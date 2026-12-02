@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { NextResponse } from "next/server.js";
 import {
   getUserProfile,
@@ -15,6 +16,7 @@ import {
   computeAnalytics,
   addAdvisorHistory,
   addToPot,
+  findSavingsPot,
   createLoginToken,
   resolveWallet,
   adjustWalletBalance,
@@ -28,15 +30,24 @@ import {
   deleteDebt,
   findOpenDebt,
   updateDebt,
+  adjustDebtAmount,
+  simplifyDebts,
   snoozeDebt,
+  addInstallment,
+  updateInstallment,
+  deleteInstallment,
+  findOpenInstallment,
   recordInstallmentPayment,
   addWishlist,
   findOpenWishlist,
+  updateWishlist,
   buyWishlist,
+  deleteWishlist,
   executePaydayStep,
   computePeriodReport,
   getPreviousPeriodKey,
   buildPeriodTelegramReport,
+  appendChatHistory,
 } from "../../../../lib/store.js";
 import {
   analyzeUserMessage,
@@ -46,11 +57,22 @@ import {
   hasTimeHint,
   applyTimeReplyToPendingItems,
   detectExplicitWalletId,
+  cleanItemName,
 } from "../../../../lib/diablo-ai.js";
 import { buildReminderTelegramMessage, buildPaydayChecklistTelegramMessage } from "../../../../lib/reminders-tg.js";
 import { isAllowedUser, appUrl } from "../../../../lib/auth.js";
 import { formatRupiah, toWibParts, fromWib, startOfWibDay, parseAmount } from "../../../../lib/format.js";
 import { getConfig } from "../../../../lib/bundled-config.js";
+import { getAgentMeta } from "../../../../lib/agent-persona.js";
+
+const replyLogStorage = new AsyncLocalStorage();
+const PENDING_TTL_MS = 30 * 60_000;
+
+function isPendingFresh(pending) {
+  if (!pending?.createdAt) return true;
+  const ts = new Date(pending.createdAt).getTime();
+  return !isNaN(ts) && Date.now() - ts <= PENDING_TTL_MS;
+}
 
 export const maxDuration = 30;
 
@@ -88,6 +110,10 @@ async function ensureBotCommands(token) {
 }
 
 async function sendTelegramMessage(chatId, text, threadId = null, replyMarkup = null) {
+  const logBucket = replyLogStorage.getStore();
+  if (Array.isArray(logBucket) && text) {
+    logBucket.push(String(text));
+  }
   const token = BOT_TOKEN;
   if (!token) return false;
 
@@ -214,7 +240,8 @@ function hasExpenseNominal(str) {
     /(?:rp\.?\s*)?\b\d+(?:[.,]\d+)?\s*(?:k|rb|ribu|jt|juta)\b/i.test(cleaned) ||
     /(?:rp\.?\s*)\d+/i.test(cleaned) ||
     /\b\d{1,3}(?:[.,]\d{3})+\b/.test(cleaned) ||
-    /\b\d{4,9}\b/.test(cleaned)
+    /\b\d{4,9}\b/.test(cleaned) ||
+    /\b(?:setengah\s+juta|stengah\s+juta|stgh\s+jt|stgh\s+juta|sejuta|satu\s+juta|gocap|noban|ceban|goceng|seceng|seribu|gopek)\b/i.test(cleaned)
   );
 }
 
@@ -494,11 +521,68 @@ async function completePendingTransferSelection(userId, chatId, threadId, pendin
     );
     await saveAndConfirmTransactions(userId, chatId, threadId, resolvedItems, freshProfile, transactions, {
       settleDebtId: pending.settleDebtId || null,
+      partialDebtSettlement: pending.partialDebtSettlement || null,
       payBillId: pending.payBillId || null,
     });
   }
 
   return { ok: true };
+}
+
+function buildInstallmentsText(profile, call = "Tuan") {
+  const all = profile?.installments || [];
+  const active = all.filter((it) => it.status !== "paid");
+  const paidCount = all.filter((it) => it.status === "paid").length;
+
+  if (active.length === 0) {
+    return (
+      `📆 *Catatan Piutang Cicilan ${call}*\n\n` +
+      `Tidak ada piutang cicilan aktif saat ini.${paidCount > 0 ? ` _(${paidCount} cicilan sudah lunas)_` : ""}`
+    );
+  }
+
+  const totalRemaining = active.reduce(
+    (a, it) => a + Math.max(0, (Number(it.totalAmount) || 0) - (Number(it.paidAmount) || 0)),
+    0
+  );
+  const lines = active.map((it, idx) => {
+    const rem = Math.max(0, (Number(it.totalAmount) || 0) - (Number(it.paidAmount) || 0));
+    const targetW = (profile?.wallets || []).find((w) => w.id === it.targetWalletId);
+    const wTxt = targetW ? ` → *${targetW.name}*` : "";
+    return (
+      `${idx + 1}. *${it.label || it.person}* (${it.person})\n` +
+      `   ↳ *${formatRupiah(it.monthlyAmount)}*/bln • ${it.paidCount}/${it.totalMonths} bln • Sisa *${formatRupiah(rem)}* • Tgl ${it.dueDay}${wTxt}`
+    );
+  });
+
+  return (
+    `📆 *Piutang Cicilan Aktif (${active.length})*\n\n` +
+    `${lines.join("\n")}\n\n` +
+    `• Total Sisa Piutang Cicilan: *${formatRupiah(totalRemaining)}*` +
+    (paidCount > 0 ? `\n• Cicilan Lunas: *${paidCount}*` : "")
+  );
+}
+
+async function sendWishlistBuyPrompt(chatId, threadId, matched, profile) {
+  const unlocked = (profile.wallets || []).filter((w) => !w.locked);
+  const rows = [];
+  for (let i = 0; i < unlocked.length; i += 2) {
+    rows.push(
+      unlocked.slice(i, i + 2).map((w) => ({
+        text: `${walletEmoji(w)} ${w.name}`,
+        callback_data: `buy_wish:${matched.id}:${w.id}`,
+      }))
+    );
+  }
+  rows.push([{ text: "✅ Tandai Dibeli (Tanpa Potong Saldo)", callback_data: `buy_wish:${matched.id}:none` }]);
+  rows.push([{ text: "❌ Batal", callback_data: "buy_wish:cancel" }]);
+
+  await sendTelegramMessage(
+    chatId,
+    `🛍️ *Beli Wishlist: ${matched.name}* (${formatRupiah(matched.price)})\nPilih sumber dana untuk mencatat pengeluarannya:`,
+    threadId,
+    { inline_keyboard: rows }
+  );
 }
 
 function buildWalletSummaryText(profile, analytics) {
@@ -668,10 +752,11 @@ async function saveAndConfirmTransactions(
   items,
   profile,
   existingTransactions = [],
-  { settleDebtId = null, payBillId = null } = {}
+  { settleDebtId = null, partialDebtSettlement = null, payBillId = null, extraNote = "" } = {}
 ) {
   const savedItems = [];
   const updatedIds = new Set();
+  const { call: userCall } = getAgentMeta(profile);
 
   for (const item of items) {
     if (item.id) {
@@ -697,8 +782,20 @@ async function saveAndConfirmTransactions(
     }
   }
 
-  if (settleDebtId) {
+  let debtStatusNote = "";
+  if (partialDebtSettlement?.debtId && partialDebtSettlement?.payAmount > 0) {
+    const adj = await adjustDebtAmount(userId, partialDebtSettlement.debtId, {
+      delta: -partialDebtSettlement.payAmount,
+      reason: "cicil/bayar sebagian",
+    });
+    if (adj?.mode === "settled") {
+      debtStatusNote = "✅ _Utang/piutang kini LUNAS (sisa Rp 0)._";
+    } else if (adj?.debt) {
+      debtStatusNote = `✅ _Cicilan dicatat! Sisa ${adj.debt.type} *${adj.debt.person}*: *${formatRupiah(adj.debt.amount)}*._`;
+    }
+  } else if (settleDebtId) {
     await updateDebt(userId, settleDebtId, { status: "paid" });
+    debtStatusNote = "✅ _Status utang/piutang juga telah ditandai LUNAS._";
   }
   if (payBillId) {
     await markFixedCostPaid(userId, payBillId, { logTx: false });
@@ -776,7 +873,7 @@ async function saveAndConfirmTransactions(
     footerNote +=
       `• Total belanja harian hari ini: *${todaySpentStr}*\n` +
       (todayRem < 0
-        ? `⚠️ _Jatah hari ini sudah minus ${formatRupiah(Math.abs(todayRem))}. Mohon kendalikan diri Tuan._`
+        ? `⚠️ _Jatah hari ini sudah minus ${formatRupiah(Math.abs(todayRem))}. Mohon kendalikan diri ${userCall}._`
         : `📉 Sisa jatah hari ini: *${formatRupiah(todayRem)}* (Jatah aman: ${safeDailyStr}/hari)`);
   } else {
     footerNote += `📉 Sisa dana harian bersih: *${formatRupiah(updatedAnalytics.budget.remainingBudget)}* (Jatah aman: ${safeDailyStr}/hari)`;
@@ -806,23 +903,24 @@ async function saveAndConfirmTransactions(
   }
 
   const extraNotes = [
-    settleDebtId ? "✅ _Status utang/piutang juga telah ditandai LUNAS._" : "",
+    debtStatusNote,
     payBillId ? "✅ _Tagihan rutin ditandai LUNAS & jadwal maju ke siklus berikutnya._" : "",
+    extraNote ? `💬 _${extraNote}_` : "",
   ]
     .filter(Boolean)
     .join("\n");
 
-  const ack = `Siap Tuan, tercatat${dateLabel}:\n${lines.join("\n")}${extraNotes ? `\n${extraNotes}` : ""}\n\n${footerNote}${switchHint}`;
+  const ack = `Siap ${userCall}, tercatat${dateLabel}:\n${lines.join("\n")}${extraNotes ? `\n${extraNotes}` : ""}\n\n${footerNote}${switchHint}`;
   await sendTelegramMessage(chatId, ack, threadId, replyMarkup);
   return savedItems;
 }
 
 async function processParsedTransactions(userId, chatId, threadId, items, profile, transactions, options = {}) {
-  const { settleDebtId = null, payBillId = null, customPrompt = "" } = options;
+  const { settleDebtId = null, partialDebtSettlement = null, payBillId = null, customPrompt = "", extraNote = "" } = options;
 
   if (items.some((s) => s.timeKnown === false)) {
     await saveUserProfile(userId, {
-      pendingPastExpense: { items, settleDebtId, payBillId, createdAt: new Date().toISOString() },
+      pendingPastExpense: { items, settleDebtId, partialDebtSettlement, payBillId, createdAt: new Date().toISOString() },
     });
     await sendPendingPastExpensePrompt(chatId, threadId, items);
     return { mode: "logger_pending_time", count: items.length };
@@ -832,7 +930,7 @@ async function processParsedTransactions(userId, chatId, threadId, items, profil
   const missingWallet = items.some((s) => !s.walletId);
   if (hasActiveWallets && missingWallet) {
     await saveUserProfile(userId, {
-      pendingWalletSelection: { items, settleDebtId, payBillId, createdAt: new Date().toISOString() },
+      pendingWalletSelection: { items, settleDebtId, partialDebtSettlement, payBillId, createdAt: new Date().toISOString() },
     });
     await sendWalletSelectionPrompt(chatId, threadId, items, profile, customPrompt);
     return { mode: "logger_pending_wallet", count: items.length };
@@ -840,9 +938,136 @@ async function processParsedTransactions(userId, chatId, threadId, items, profil
 
   const saved = await saveAndConfirmTransactions(userId, chatId, threadId, items, profile, transactions, {
     settleDebtId,
+    partialDebtSettlement,
     payBillId,
+    extraNote,
   });
   return { mode: "logger_saved", count: saved.length };
+}
+
+async function sendWebLinkReply(userId, chatId, threadId, call = "Tuan") {
+  const token = await createLoginToken(userId);
+  const loginUrl = `${appUrl()}/auth/verify?token=${token}`;
+  const reply =
+    `Siap ${call}, ini tautan langsung menuju Web Dashboard ${call} (berlaku 10 menit):\n\n` +
+    `👉 [Buka Web Dashboard Diablo](${loginUrl})\n\n` +
+    `_Silakan klik tombol di bawah untuk langsung membukanya._`;
+  await sendTelegramMessage(chatId, reply, threadId, {
+    inline_keyboard: [[{ text: "🔑 Buka Web Dashboard", url: loginUrl }]],
+  });
+  return { ok: true, mode: "web_dashboard_link" };
+}
+
+async function sendUndoReply(userId, chatId, threadId, profile, agentMeta = { call: "Tuan", selfRef: "hamba" }) {
+  const call = agentMeta.call || "Tuan";
+  const selfRef = agentMeta.selfRef || "hamba";
+  if (
+    profile?.pendingWalletSelection?.items?.length ||
+    profile?.pendingWalletSelection?.transfers?.length ||
+    profile?.pendingPastExpense?.items?.length ||
+    profile?.pendingAuditAdjustment
+  ) {
+    await saveUserProfile(userId, { pendingPastExpense: null, pendingWalletSelection: null, pendingAuditAdjustment: null });
+    await sendTelegramMessage(chatId, `Siap ${call}, aksi tertunda telah ${selfRef} batalkan.`, threadId);
+    return { ok: true, mode: "pending_cancelled" };
+  }
+  const removed = await undoLastTransaction(userId);
+  const reply = removed
+    ? `Siap ${call}. Catatan terakhir (*${removed.item}* - ${formatRupiah(removed.amount)}${removed.walletName ? ` • ${removed.walletName}` : ""}) telah dibatalkan & saldo dikembalikan.`
+    : `Maaf ${call}, tidak ada transaksi yang bisa dibatalkan.`;
+  await sendTelegramMessage(chatId, reply, threadId);
+  return { ok: true, mode: "undo_done" };
+}
+
+async function sendLaporanReply(userId, chatId, threadId, profile, transactions, periodChoice = "current") {
+  let report = computePeriodReport(profile, transactions);
+  if (periodChoice === "previous" || report.summary.txCount === 0) {
+    const prevKey = getPreviousPeriodKey(report.period.key);
+    const prevReport = computePeriodReport(profile, transactions, prevKey);
+    if (periodChoice === "previous" || prevReport.summary.txCount > 0) {
+      report = prevReport;
+    }
+  }
+  const token = await createLoginToken(userId);
+  const reportUrl = `${appUrl()}/auth/verify?token=${token}&next=${encodeURIComponent(`/laporan?period=${report.period.key}`)}`;
+  const { text: reportText, replyMarkup } = buildPeriodTelegramReport(profile, report, reportUrl);
+  await sendTelegramMessage(chatId, reportText, threadId, replyMarkup);
+  return { ok: true, mode: "period_report", period: report.period.key };
+}
+
+async function sendRekapReply(userId, chatId, threadId, profile, analytics) {
+  const rem = formatRupiah(analytics.budget.remainingBudget);
+  const safeDaily = formatRupiah(analytics.budget.safeDailySpend);
+  const todaySpent = formatRupiah(analytics.budget.todaySpent);
+  const totalIncome = analytics.budget.totalIncomeCycle || 0;
+  const days = analytics.cycle.daysRemaining;
+  const walletLines = (profile.wallets || []).map((w) => `• ${walletEmoji(w)} ${w.name}: *${formatRupiah(w.balance)}*`).join("\n");
+  const incomeLine = totalIncome > 0 ? `• Pemasukan Siklus Ini: *+${formatRupiah(totalIncome)}*\n` : "";
+  const token = await createLoginToken(userId);
+  const loginUrl = `${appUrl()}/auth/verify?token=${token}`;
+  const rekap =
+    `📜 *Status Pundi-pundi (${days} Hari ke Gajian)*\n\n` +
+    `• Sisa Dana Harian Bersih: *${rem}*\n` +
+    `• Jatah Aman Harian: *${safeDaily}/hari*\n` +
+    `• Pengeluaran Hari Ini: *${todaySpent}*\n` +
+    incomeLine +
+    `• Needs vs Wants: *${analytics.leakDetector.needsPercent}% vs ${analytics.leakDetector.wantsPercent}%*\n\n` +
+    (walletLines ? `*Rincian Sumber Dana:*\n${walletLines}\n\n` : "") +
+    `_${analytics.message}_`;
+  await sendTelegramMessage(chatId, rekap, threadId, {
+    inline_keyboard: [[{ text: "🔑 Buka Web Dashboard", url: loginUrl }]],
+  });
+  return { ok: true, mode: "rekap_query" };
+}
+
+async function sendAnalisisReply(userId, chatId, threadId, profile, analytics, call = "Tuan") {
+  const rem = formatRupiah(analytics.budget.remainingBudget);
+  const safeDaily = formatRupiah(analytics.budget.safeDailySpend);
+  const days = analytics.cycle.daysRemaining;
+  const spent = formatRupiah(analytics.budget.spent);
+  const statusIcon = analytics.status === "AMAN" ? "🟢" : analytics.status === "HATI_HATI" ? "🟡" : "🔴";
+  const topCatLines = (analytics.categories || [])
+    .slice(0, 4)
+    .map((c) => `• ${c.category}: *${formatRupiah(c.spent)}* (${c.percent}%)`)
+    .join("\n");
+  const varLines = (analytics.variableAverages || [])
+    .filter((v) => v.total > 0)
+    .map((v) => `• ${v.label}: rata-rata *${formatRupiah(v.avgMonthly)}/bln*`)
+    .join("\n");
+  const token = await createLoginToken(userId);
+  const loginUrl = `${appUrl()}/auth/verify?token=${token}`;
+  const reply =
+    `📊 *Laporan Analisis Finansial ${call}*\n\n` +
+    `${statusIcon} *Status: ${analytics.status}*\n` +
+    `_${analytics.message}_\n\n` +
+    `💰 *Siklus (${days} Hari ke Gajian)*\n` +
+    `• Sisa Dana Harian Bersih: *${rem}*\n` +
+    `• Terpakai Harian: *${spent}*\n` +
+    `• Jatah Aman: *${safeDaily}/hari*\n\n` +
+    `🛍️ *Kategori Terbesar:*\n${topCatLines || "• _Belum ada pengeluaran._"}` +
+    (varLines ? `\n\n⚡ *Rata-rata Rutin Variabel:*\n${varLines}` : "") +
+    `\n\n👉 [Buka Visual Web Dashboard ${call}](${loginUrl})`;
+  await sendTelegramMessage(chatId, reply, threadId, {
+    inline_keyboard: [[{ text: "🔑 Buka Web Dashboard Lengkap", url: loginUrl }]],
+  });
+  return { ok: true, mode: "fast_analysis_query" };
+}
+
+async function sendGajianReply(userId, chatId, threadId, profile, analytics) {
+  const token = await createLoginToken(userId);
+  const webUrl = `${appUrl()}/auth/verify?token=${token}&next=${encodeURIComponent("/tabungan#gajian")}`;
+  const { text: pcText, replyMarkup } = buildPaydayChecklistTelegramMessage(profile, analytics, webUrl);
+  await sendTelegramMessage(chatId, pcText, threadId, replyMarkup);
+  return { ok: true, mode: "payday_checklist" };
+}
+
+async function sendWishlistViewReply(userId, chatId, threadId, profile) {
+  const token = await createLoginToken(userId);
+  const wishUrl = `${appUrl()}/auth/verify?token=${token}&next=${encodeURIComponent("/tabungan#wishlist")}`;
+  await sendTelegramMessage(chatId, buildWishlistText(profile), threadId, {
+    inline_keyboard: [[{ text: "🛍️ Kelola Wishlist di Web", url: wishUrl }]],
+  });
+  return { ok: true, mode: "wishlist_view" };
 }
 
 export async function POST(req) {
@@ -885,6 +1110,7 @@ export async function POST(req) {
         ]);
 
         const settleDebtId = profile?.pendingPastExpense?.settleDebtId || null;
+        const partialDebtSettlement = profile?.pendingPastExpense?.partialDebtSettlement || null;
         const payBillId = profile?.pendingPastExpense?.payBillId || null;
         let pendingItems = profile?.pendingPastExpense?.items || [];
         if (pendingItems.length === 0) {
@@ -918,6 +1144,7 @@ export async function POST(req) {
         await answerCallbackQuery(cbId, "Waktu dicatat!");
         const res = await processParsedTransactions(cbUserId, cbChatId, cbThreadId, resolved, profile, transactions, {
           settleDebtId,
+          partialDebtSettlement,
           payBillId,
         });
         return NextResponse.json({ ok: true, ...res });
@@ -970,6 +1197,7 @@ export async function POST(req) {
         await answerCallbackQuery(cbId, `Masuk ke ${wallet.name}!`);
         await saveAndConfirmTransactions(cbUserId, cbChatId, cbThreadId, resolvedItems, profile, transactions, {
           settleDebtId: pending.settleDebtId || null,
+          partialDebtSettlement: pending.partialDebtSettlement || null,
           payBillId: pending.payBillId || null,
         });
         return NextResponse.json({ ok: true, mode: "wallet_picked_saved", walletId: wallet.id });
@@ -1322,1221 +1550,1397 @@ export async function POST(req) {
     }
 
     const userId = fromId;
+    const sentLog = [];
 
-    // Command: /id
-    if (text === "/id" || text.startsWith("/id@")) {
-      const reply =
-        `Siap Tuan, ini identitas kanal Tuan:\n` +
-        `• *User ID:* \`${userId}\`\n` +
-        `• *Chat ID:* \`${chatId}\`\n` +
-        `• *Topic ID:* \`${threadId || "None"}\``;
-      await sendTelegramMessage(chatId, reply, threadId);
-      return NextResponse.json({ ok: true });
-    }
-
-    // Web Dashboard request
-    const isWebLoginRequest =
-      text === "/web" ||
-      text.startsWith("/web@") ||
-      text.startsWith("/web ") ||
-      text === "/dashboard" ||
-      text.startsWith("/dashboard@") ||
-      text.startsWith("/dashboard ") ||
-      text === "/login" ||
-      text.startsWith("/login@") ||
-      text.startsWith("/login ") ||
-      text === "/app" ||
-      text.startsWith("/app@") ||
-      text === "/link" ||
-      text.startsWith("/link@") ||
-      lower === "web" ||
-      lower === "website" ||
-      lower === "dashboard" ||
-      lower === "login" ||
-      lower.includes("buka web") ||
-      lower.includes("buka dashboard") ||
-      lower.includes("web dashboard") ||
-      lower.includes("link web") ||
-      lower.includes("link login") ||
-      lower.includes("link dashboard") ||
-      lower.includes("masuk web") ||
-      lower.includes("masuk dashboard") ||
-      lower.includes("akses web") ||
-      lower.includes("akses dashboard") ||
-      lower.includes("minta link") ||
-      lower.includes("web dong") ||
-      lower.includes("dashboard dong");
-
-    if (isWebLoginRequest) {
-      const token = await createLoginToken(userId);
-      const baseUrl = appUrl();
-      const loginUrl = `${baseUrl}/auth/verify?token=${token}`;
-
-      const reply =
-        `Siap Tuan, ini tautan langsung menuju Web Dashboard Tuan (berlaku 10 menit):\n\n` +
-        `👉 [Buka Web Dashboard Diablo](${loginUrl})\n\n` +
-        `_Silakan klik tombol di bawah untuk langsung membukanya._`;
-
-      const markup = { inline_keyboard: [[{ text: "🔑 Buka Web Dashboard", url: loginUrl }]] };
-      await sendTelegramMessage(chatId, reply, threadId, markup);
-      return NextResponse.json({ ok: true, mode: "web_dashboard_link" });
-    }
-
-    const fromUser = message.from;
-    const tgName = [fromUser?.first_name, fromUser?.last_name].filter(Boolean).join(" ");
-    const tgUsername = fromUser?.username || "";
-
-    const profile = await getUserProfile(userId);
-    if (profile && (!profile.telegramUsername || !profile.telegramName || !profile.ownerName)) {
-      saveUserProfile(userId, {
-        ownerName: profile.ownerName || tgName || (userId === "1128526190" ? "Alfin" : ""),
-        telegramName: profile.telegramName || tgName,
-        telegramUsername: profile.telegramUsername || tgUsername || (userId === "1128526190" ? "nocelestial14" : ""),
-      }).catch(() => {});
-    }
-
-    // Command: /start atau /help
-    if (text === "/start" || text === "/help" || text.startsWith("/start@") || text.startsWith("/help@")) {
-      const isConfigured = profile && (profile.monthlyIncome > 0 || (profile.wallets || []).length > 0);
-      const token = await createLoginToken(userId);
-      const loginUrl = `${appUrl()}/auth/verify?token=${token}`;
-
-      if (!isConfigured) {
-        const welcome =
-          `*Kukuku... Selamat datang, Tuan. Hamba Diablo, pelayan finansial pribadi Tuan.*\n\n` +
-          `Pundi-pundi Tuan belum dikonfigurasi. Klik tombol di bawah untuk mulai mengatur.`;
-        await sendTelegramMessage(chatId, welcome, threadId, {
-          inline_keyboard: [[{ text: "⚙️ Atur Pundi-pundi Sekarang", url: loginUrl }]],
-        });
-        return NextResponse.json({ ok: true });
+    const handleIncomingMessage = async () => {
+      // Command: /id
+      if (text === "/id" || text.startsWith("/id@")) {
+        const reply =
+          `Siap Tuan, ini identitas kanal Tuan:\n` +
+          `• *User ID:* \`${userId}\`\n` +
+          `• *Chat ID:* \`${chatId}\`\n` +
+          `• *Topic ID:* \`${threadId || "None"}\``;
+        await sendTelegramMessage(chatId, reply, threadId);
+        return { ok: true, _skipHistory: true };
       }
 
-      const welcome =
-        `*Siap Tuan. Hamba Diablo, pelayan setia pundi-pundi Tuan.*\n\n` +
-        `Tuan cukup chat santai dengan bahasa sehari-hari:\n` +
-        `• *Catat Keluar/Masuk:* \`makan siang 15k\` atau \`dapet duit 50k dari ngamen\` → muncul tombol pilih dana!\n` +
-        `• *Langsung Kurangi Dana:* \`kopi 15k pake cash\` atau \`beli barang 200k pake spaylater\`.\n` +
-        `• *Bayar SPayLater / Pindah Dana:* \`bayar spaylater 500k dari bni\` atau \`tarik tunai 200k dari bni ke cash\`.\n` +
-        `• *Cek Surplus & Audit Saldo:* \`/saldo\`, atau \`audit bni 35k cash 273k saqu 1.313jt\`.\n` +
-        `• *Reminder Tagihan & Utang:* \`/reminder\`, \`/utang\`, atau \`udah bayar spotify 30k pake bni\`.\n` +
-        `• *Analisis & Batal:* \`/rekap\`, \`/analisis\`, \`/undo\`.`;
+      const fromUser = message.from;
+      const tgName = [fromUser?.first_name, fromUser?.last_name].filter(Boolean).join(" ");
+      const tgUsername = fromUser?.username || "";
 
-      await sendTelegramMessage(chatId, welcome, threadId, {
-        inline_keyboard: [[{ text: "🔑 Buka Web Dashboard", url: loginUrl }]],
-      });
-      return NextResponse.json({ ok: true });
-    }
-
-    // Command: /undo atau batal
-    const isUndoRequest =
-      text === "/undo" ||
-      text.startsWith("/undo@") ||
-      /^(?:tolong\s+)?(?:undo|batal(?:in|kan)?|hapus\s+transaksi\s+terakhir|salah\s+catat)(?:\s+(?:dong|ya|aja|barusan))?$/i.test(lower);
-
-    if (isUndoRequest) {
-      if (profile?.pendingWalletSelection?.items?.length || profile?.pendingPastExpense?.items?.length || profile?.pendingAuditAdjustment) {
-        await saveUserProfile(userId, { pendingPastExpense: null, pendingWalletSelection: null, pendingAuditAdjustment: null });
-        await sendTelegramMessage(chatId, "Siap Tuan, aksi tertunda telah hamba batalkan.", threadId);
-        return NextResponse.json({ ok: true, mode: "pending_cancelled" });
+      const profile = await getUserProfile(userId);
+      if (profile && (!profile.telegramUsername || !profile.telegramName || !profile.ownerName)) {
+        await saveUserProfile(userId, {
+          ownerName: profile.ownerName || tgName || (userId === "1128526190" ? "Alfin" : ""),
+          telegramName: profile.telegramName || tgName,
+          telegramUsername: profile.telegramUsername || tgUsername || (userId === "1128526190" ? "nocelestial14" : ""),
+        }).catch(() => {});
       }
-      const removed = await undoLastTransaction(userId);
-      const reply = removed
-        ? `Siap Tuan. Catatan terakhir (*${removed.item}* - ${formatRupiah(removed.amount)}${removed.walletName ? ` • ${removed.walletName}` : ""}) telah dibatalkan & saldo dikembalikan.`
-        : `Maaf Tuan, tidak ada transaksi yang bisa dibatalkan.`;
-      await sendTelegramMessage(chatId, reply, threadId);
-      return NextResponse.json({ ok: true, mode: "undo_done" });
-    }
+      const agentMeta = getAgentMeta(profile);
+      const userCall = agentMeta.call;
 
-    // Command: /nabung
-    const isNabungCmd =
-      lower.startsWith("/nabung") ||
-      lower.startsWith("nabung ") ||
-      lower.startsWith("isi tabungan ") ||
-      lower.startsWith("setor tabungan ");
+      // Web Dashboard request (slash command atau frasa tepat; frasa bebas ditangani NLU WEB_LINK)
+      const isWebLoginRequest =
+        text === "/web" ||
+        text.startsWith("/web@") ||
+        text.startsWith("/web ") ||
+        text === "/dashboard" ||
+        text.startsWith("/dashboard@") ||
+        text.startsWith("/dashboard ") ||
+        text === "/login" ||
+        text.startsWith("/login@") ||
+        text.startsWith("/login ") ||
+        text === "/app" ||
+        text.startsWith("/app@") ||
+        text === "/link" ||
+        text.startsWith("/link@") ||
+        /^(?:web|website|dashboard|login|buka\s+web|buka\s+dashboard|link\s+(?:web|login|dashboard)|minta\s+link)$/i.test(lower);
 
-    if (isNabungCmd) {
-      const raw = text.replace(/^(?:\/nabung(?:@\S+)?|nabung|isi\s+tabungan|setor\s+tabungan)\s*/i, "").trim();
-      const match = raw.match(/^(.+?)\s+([\d.,]+)\s*(jt|juta|rb|ribu|k)?$/i);
-
-      if (!match) {
-        const potsList = (profile.savingsPots || []).map((p) => `• *${p.name}*`).join("\n");
-        await sendTelegramMessage(
-          chatId,
-          `Siap Tuan. Format menabung:\n\`nabung <nama pos> <nominal>\`\n\nPos tabungan Tuan saat ini:\n${potsList || "- Belum ada pos"}`,
-          threadId
-        );
-        return NextResponse.json({ ok: true });
+      if (isWebLoginRequest) {
+        return sendWebLinkReply(userId, chatId, threadId, userCall);
       }
 
-      const potName = match[1].trim();
-      const amount = parseNominalString(match[2], match[3]);
-      if (amount <= 0) {
-        await sendTelegramMessage(chatId, `Maaf Tuan, nominal menabung harus lebih dari 0.`, threadId);
-        return NextResponse.json({ ok: true });
-      }
+      // Command: /start atau /help
+      if (text === "/start" || text.startsWith("/start@") || text === "/help" || text.startsWith("/help@")) {
+        const isConfigured = profile && (profile.monthlyIncome > 0 || (profile.wallets || []).length > 0);
+        const token = await createLoginToken(userId);
+        const loginUrl = `${appUrl()}/auth/verify?token=${token}`;
 
-      const result = await addToPot(userId, { name: potName }, amount);
-      if (!result.pot) {
-        const available = (profile.savingsPots || []).map((p) => `*${p.name}*`).join(", ");
-        await sendTelegramMessage(
-          chatId,
-          `Maaf Tuan, pos tabungan "${potName}" tidak ditemukan.\nPos tersedia: ${available || "Belum ada"}.`,
-          threadId
-        );
-        return NextResponse.json({ ok: true });
-      }
-
-      const pot = result.pot;
-      const pct = pot.target > 0 ? Math.min(100, Math.round((pot.saved / pot.target) * 100)) : 0;
-      await sendTelegramMessage(
-        chatId,
-        `💰 *Setoran Tabungan Berhasil!*\n• Pos: *${pot.name}*\n• Setoran: *+${formatRupiah(amount)}*\n• Terkumpul: *${formatRupiah(pot.saved)}* / ${formatRupiah(pot.target)} (${pct}%)`,
-        threadId
-      );
-      return NextResponse.json({ ok: true });
-    }
-
-    // Command: /reset
-    const isResetRequest =
-      text === "/reset" ||
-      text.startsWith("/reset@") ||
-      lower.includes("hapus semua data") ||
-      lower.includes("hapus semua riwayat");
-
-    if (isResetRequest) {
-      await clearUserData(userId);
-      const token = await createLoginToken(userId);
-      const loginUrl = `${appUrl()}/auth/verify?token=${token}`;
-      await sendTelegramMessage(
-        chatId,
-        `Siap Tuan. Seluruh data telah dibersihkan. Atur ulang lewat \`gajiku 8jt 25\` atau [Web Dashboard](${loginUrl}).`,
-        threadId,
-        { inline_keyboard: [[{ text: "⚙️ Atur Pundi-pundi", url: loginUrl }]] }
-      );
-      return NextResponse.json({ ok: true, mode: "reset_done" });
-    }
-
-    // Command: /setgaji
-    const isSetGajiCmd = lower.startsWith("/setgaji");
-    const naturalGajiMatch = text.match(/^(?:atur\s+|set\s+)?(?:gaji|budget|pendapatan|penghasilan)(?:ku)?\s+([\d.,]+)\s*(jt|juta|rb|ribu|k)?(?:\s+(?:tanggal|tgl)?\s*(\d{1,2}))?$/i);
-
-    if (isSetGajiCmd || naturalGajiMatch) {
-      const match = isSetGajiCmd
-        ? text.replace(/^\/setgaji(?:@\S+)?\s*/i, "").trim().match(/^([\d.,]+)\s*(jt|juta|rb|ribu|k)?(?:\s+(\d{1,2}))?/i)
-        : naturalGajiMatch;
-
-      if (!match) {
-        await sendTelegramMessage(chatId, `Format: \`gajiku <nominal> <tgl_gajian>\``, threadId);
-        return NextResponse.json({ ok: true });
-      }
-      const num = parseNominalString(match[1], match[2]);
-      const nextPayday = match[3] ? Math.min(28, Math.max(1, Number(match[3]))) : (profile?.paydayDate || 25);
-      const updated = await saveUserProfile(userId, {
-        ...(profile || {}),
-        monthlyIncome: num,
-        paydayDate: nextPayday,
-      });
-      await sendTelegramMessage(
-        chatId,
-        `Siap Tuan. Pendapatan diperbarui menjadi *${formatRupiah(updated.monthlyIncome)}* (Gajian tanggal *${updated.paydayDate}*).`,
-        threadId
-      );
-      return NextResponse.json({ ok: true });
-    }
-
-    // WAJIB KONFIGURASI
-    const isConfigured = profile && (Number(profile.monthlyIncome) > 0 || (profile.wallets || []).length > 0);
-    if (!isConfigured) {
-      const token = await createLoginToken(userId);
-      const loginUrl = `${appUrl()}/auth/verify?token=${token}`;
-      await sendTelegramMessage(
-        chatId,
-        `⚠️ *Pundi-pundi Tuan Belum Dikonfigurasi!*\nAtur di [Web Dashboard](${loginUrl}) atau ketik \`/setgaji 8jt 25\`.`,
-        threadId,
-        { inline_keyboard: [[{ text: "⚙️ Atur Pundi-pundi Sekarang", url: loginUrl }]] }
-      );
-      return NextResponse.json({ ok: true, note: "Unconfigured user blocked" });
-    }
-
-    const transactions = await getTransactions(userId, 250);
-    const analytics = computeAnalytics(profile, transactions);
-
-    // Tangkap balasan teks NAMA DANA jika ada pendingWalletSelection yang sedang menunggu
-    if ((profile?.pendingWalletSelection?.items?.length || profile?.pendingWalletSelection?.transfers?.length) && !hasNominal && !photos) {
-      const matchedWallet = resolveWallet(profile, text.replace(/^(?:pake|pakai|masuk(?:\s+ke)?|ke|dari)\s+/i, "").trim());
-      if (matchedWallet) {
-        const pending = profile.pendingWalletSelection;
-        if (pending.mode === "transfer" && pending.transfers?.length) {
-          await completePendingTransferSelection(userId, chatId, threadId, pending, matchedWallet, profile, transactions);
-          return NextResponse.json({ ok: true, mode: "transfer_wallet_text_saved", walletId: matchedWallet.id });
-        }
-        const resolvedItems = pending.items.map((it) =>
-          it.walletId ? it : { ...it, walletId: matchedWallet.id, walletName: matchedWallet.name, paymentMethod: matchedWallet.name }
-        );
-        await saveAndConfirmTransactions(userId, chatId, threadId, resolvedItems, profile, transactions, {
-          settleDebtId: pending.settleDebtId || null,
-          payBillId: pending.payBillId || null,
-        });
-        return NextResponse.json({ ok: true, mode: "wallet_text_reply_saved", walletId: matchedWallet.id });
-      }
-    }
-
-    // Tangkap balasan jam/waktu untuk catatan tanggal lampau yang tertunda
-    const isTimeReplyCandidate =
-      !hasNominal &&
-      !photos &&
-      hasTimeHint(text) &&
-      !lower.includes("?") &&
-      !lower.includes("berapa") &&
-      !lower.includes("boros") &&
-      !lower.includes("keluar") &&
-      !lower.includes("habis") &&
-      !lower.includes("rekap") &&
-      !lower.includes("analisis");
-
-    if (isTimeReplyCandidate) {
-      const settleDebtId = profile?.pendingPastExpense?.settleDebtId || null;
-      const payBillId = profile?.pendingPastExpense?.payBillId || null;
-      let pendingItems = profile?.pendingPastExpense?.items || [];
-      if (pendingItems.length > 0) {
-        const updatedItems = applyTimeReplyToPendingItems(pendingItems, text);
-        if (updatedItems.some((it) => it.timeKnown === false)) {
-          await saveUserProfile(userId, {
-            pendingPastExpense: { items: updatedItems, settleDebtId, payBillId, createdAt: new Date().toISOString() },
+        if (!isConfigured) {
+          const welcome =
+            `*Kukuku... Selamat datang, ${userCall}. ${agentMeta.selfRef === "hamba" ? "Hamba" : "Saya"} ${agentMeta.name}, pelayan finansial pribadi ${userCall}.*\n\n` +
+            `Pundi-pundi ${userCall} belum dikonfigurasi. Klik tombol di bawah untuk mulai mengatur.`;
+          await sendTelegramMessage(chatId, welcome, threadId, {
+            inline_keyboard: [[{ text: "⚙️ Atur Pundi-pundi Sekarang", url: loginUrl }]],
           });
-          await sendPendingPastExpensePrompt(chatId, threadId, updatedItems);
-          return NextResponse.json({ ok: true, mode: "pending_time_partial" });
+          return { ok: true, _skipHistory: true };
         }
-        await saveUserProfile(userId, { pendingPastExpense: null });
-        const res = await processParsedTransactions(userId, chatId, threadId, updatedItems, profile, transactions, {
-          settleDebtId,
-          payBillId,
+
+        const welcome =
+          `*Siap ${userCall}. ${agentMeta.name} siap menjaga pundi-pundi ${userCall}.*\n\n` +
+          `${userCall} cukup chat santai dengan bahasa sehari-hari:\n` +
+          `• *Catat Keluar/Masuk:* \`makan siang 15k\`, \`kopi goceng cash\`, atau \`dapet duit 50k dari freelance\`.\n` +
+          `• *Pindah Dana / Bayar PayLater:* \`taro 200k dr bni ke saqu wishlist\` atau \`bayar spaylater 500k dari bni\`.\n` +
+          `• *Wishlist & Nabung:* \`masukin keyboard 650rb ke wishlist\` atau \`nabung 300rb buat liburan\`.\n` +
+          `• *Utang & Cicilan:* \`andani tf 50rb dulu buat cicil utangnya\` atau \`budi udah bayar cicilan hp\`.\n` +
+          `• *Edit & Split Transaksi:* \`kopi harusnya 22k\`, \`ikan bakar bagi dua jadi 68.5k\`, \`pindahin ke cash\`.\n` +
+          `• *Laporan & Tanya:* \`/saldo\`, \`/rekap\`, \`/analisis\`, \`/laporan\`, \`/gajian\`, \`/wishlist\`, \`/undo\`.`;
+
+        await sendTelegramMessage(chatId, welcome, threadId, {
+          inline_keyboard: [[{ text: "🔑 Buka Web Dashboard", url: loginUrl }]],
         });
-        return NextResponse.json({ ok: true, ...res });
+        return { ok: true, _skipHistory: true };
       }
-    }
 
-    // Command: /saldo atau /surplus
-    if (
-      text === "/saldo" ||
-      text.startsWith("/saldo@") ||
-      text === "/surplus" ||
-      text.startsWith("/surplus@") ||
-      lower === "saldo" ||
-      lower === "cek saldo" ||
-      lower === "cek surplus" ||
-      lower === "surplus" ||
-      lower === "cek dana" ||
-      lower === "dompet"
-    ) {
-      const token = await createLoginToken(userId);
-      const loginUrl = `${appUrl()}/auth/verify?token=${token}`;
-      await sendTelegramMessage(chatId, buildWalletSummaryText(profile, analytics), threadId, {
-        inline_keyboard: [[{ text: "🔑 Buka Web Dashboard", url: loginUrl }]],
-      });
-      return NextResponse.json({ ok: true, mode: "fast_saldo_query" });
-    }
+      // Command: /undo atau batal aksi tertunda
+      const hasActivePending =
+        (isPendingFresh(profile?.pendingWalletSelection) &&
+          (profile?.pendingWalletSelection?.items?.length || profile?.pendingWalletSelection?.transfers?.length)) ||
+        (isPendingFresh(profile?.pendingPastExpense) && profile?.pendingPastExpense?.items?.length) ||
+        Boolean(profile?.pendingAuditAdjustment);
 
-    // Command: /reminder atau /tagihan
-    if (
-      text === "/reminder" ||
-      text.startsWith("/reminder@") ||
-      text === "/tagihan" ||
-      text.startsWith("/tagihan@") ||
-      lower === "reminder" ||
-      lower === "cek reminder" ||
-      lower === "cek tagihan" ||
-      lower === "tagihan" ||
-      lower === "tagihan bulanan"
-    ) {
-      const { text: remText, replyMarkup } = buildReminderTelegramMessage(profile, analytics, { onlyUrgent: false });
-      await sendTelegramMessage(chatId, remText, threadId, replyMarkup);
-      return NextResponse.json({ ok: true, mode: "fast_reminder_query" });
-    }
+      const isUndoRequest =
+        text === "/undo" ||
+        text.startsWith("/undo@") ||
+        /^(?:tolong\s+)?(?:undo|batal(?:in|kan)?(?:\s+(?:transaksi|catatan|catetan)(?:\s+terakhir)?)?|hapus\s+(?:transaksi|catatan|catetan)\s+terakhir|salah\s+catat)(?:\s+(?:dong|ya|aja|deh|lah|barusan|bos|tuan))?$/i.test(lower) ||
+        (hasActivePending && /^(?:tolong\s+)?(?:gajadi|ga\s*jadi|gak\s*jadi|nggak\s*jadi|cancel|skip)(?:\s+(?:aja|deh|ya|dong|lah|bos|tuan))?$/i.test(lower));
 
-    // Command: /utang
-    if (
-      text === "/utang" ||
-      text.startsWith("/utang@") ||
-      text === "/piutang" ||
-      text.startsWith("/piutang@") ||
-      lower === "utang" ||
-      lower === "piutang" ||
-      lower === "utang piutang" ||
-      lower === "cek utang" ||
-      lower === "cek piutang" ||
-      lower === "cek utang piutang"
-    ) {
-      await sendTelegramMessage(chatId, buildDebtsListText(profile), threadId);
-      return NextResponse.json({ ok: true, mode: "fast_debts_query" });
-    }
+      if (isUndoRequest) {
+        return sendUndoReply(userId, chatId, threadId, profile, agentMeta);
+      }
 
-    // Command: /audit (petunjuk jika tanpa angka)
-    if (text === "/audit" || text.startsWith("/audit@")) {
-      const guide =
-        `🔍 *Audit Saldo (Cek Surplus / Gap)*\n\n` +
-        `Cukup ketik saldo asli di HP Tuan sekarang, contoh:\n` +
-        `\`audit bni 35k cash 273k saqu 1.313jt spaylater 0\`\n\n` +
-        `Diablo akan langsung membandingkan saldo catatan vs saldo real dan menampilkan surplus/minus tiap dana.`;
-      await sendTelegramMessage(chatId, guide, threadId);
-      return NextResponse.json({ ok: true, mode: "audit_guide" });
-    }
+      // Command: /nabung (slash command langsung; bahasa santai ditangani AI NLU potUpdates!)
+      if (lower.startsWith("/nabung")) {
+        const raw = text.replace(/^\/nabung(?:@\S+)?\s*/i, "").trim();
+        const match = raw.match(/^(.+?)\s+([\d.,]+)\s*(jt|juta|rb|ribu|k)?$/i);
 
-    // Command: /laporan (laporan siklus bulanan + link halaman /laporan & sheet)
-    const isLaporanRequest =
-      text === "/laporan" ||
-      text.startsWith("/laporan@") ||
-      text === "/report" ||
-      text.startsWith("/report@") ||
-      lower === "laporan" ||
-      lower === "laporan bulanan" ||
-      lower === "report bulanan" ||
-      lower === "laporan periode" ||
-      lower === "report sheet" ||
-      lower === "rekap bulanan";
+        if (!match) {
+          const potsList = (profile.savingsPots || []).map((p) => `• *${p.name}*`).join("\n");
+          await sendTelegramMessage(
+            chatId,
+            `Siap ${userCall}. Format menabung:\n\`/nabung <nama pos> <nominal>\` atau ketik santai \`nabung 300rb buat liburan\`.\n\nPos tabungan ${userCall} saat ini:\n${potsList || "- Belum ada pos"}`,
+            threadId
+          );
+          return { ok: true };
+        }
 
-    if (isLaporanRequest) {
-      let report = computePeriodReport(profile, transactions);
-      if (report.summary.txCount === 0) {
-        const prevKey = getPreviousPeriodKey(report.period.key);
-        const prevReport = computePeriodReport(profile, transactions, prevKey);
-        if (prevReport.summary.txCount > 0) {
-          report = prevReport;
+        const potName = match[1].trim();
+        const amount = parseNominalString(match[2], match[3]);
+        if (amount <= 0) {
+          await sendTelegramMessage(chatId, `Maaf ${userCall}, nominal menabung harus lebih dari 0.`, threadId);
+          return { ok: true };
+        }
+
+        const result = await addToPot(userId, { name: potName }, amount);
+        if (!result.pot) {
+          const available = (profile.savingsPots || []).map((p) => `*${p.name}*`).join(", ");
+          await sendTelegramMessage(
+            chatId,
+            `Maaf ${userCall}, pos tabungan "${potName}" tidak ditemukan.\nPos tersedia: ${available || "Belum ada"}.`,
+            threadId
+          );
+          return { ok: true };
+        }
+
+        const pot = result.pot;
+        const pct = pot.target > 0 ? Math.min(100, Math.round((pot.saved / pot.target) * 100)) : 0;
+        await sendTelegramMessage(
+          chatId,
+          `💰 *Setoran Tabungan Berhasil!*\n• Pos: *${pot.name}*\n• Setoran: *+${formatRupiah(amount)}*\n• Terkumpul: *${formatRupiah(pot.saved)}* / ${formatRupiah(pot.target)} (${pct}%)`,
+          threadId
+        );
+        return { ok: true, mode: "nabung_cmd_done" };
+      }
+
+      // Command: /reset
+      const isResetRequest =
+        text === "/reset" ||
+        text.startsWith("/reset@") ||
+        lower.includes("hapus semua data") ||
+        lower.includes("hapus semua riwayat");
+
+      if (isResetRequest) {
+        await clearUserData(userId);
+        const token = await createLoginToken(userId);
+        const loginUrl = `${appUrl()}/auth/verify?token=${token}`;
+        await sendTelegramMessage(
+          chatId,
+          `Siap ${userCall}. Seluruh data telah dibersihkan. Atur ulang lewat \`/setgaji 8jt 25\` atau [Web Dashboard](${loginUrl}).`,
+          threadId,
+          { inline_keyboard: [[{ text: "⚙️ Atur Pundi-pundi", url: loginUrl }]] }
+        );
+        return { ok: true, mode: "reset_done", _skipHistory: true };
+      }
+
+      // Command: /setgaji
+      const isSetGajiCmd = lower.startsWith("/setgaji");
+      const naturalGajiMatch = text.match(/^(?:atur\s+|set\s+)?(?:gaji|budget|pendapatan|penghasilan)(?:ku)?\s+([\d.,]+)\s*(jt|juta|rb|ribu|k)?(?:\s+(?:tanggal|tgl)?\s*(\d{1,2}))?$/i);
+
+      if (isSetGajiCmd || naturalGajiMatch) {
+        const match = isSetGajiCmd
+          ? text.replace(/^\/setgaji(?:@\S+)?\s*/i, "").trim().match(/^([\d.,]+)\s*(jt|juta|rb|ribu|k)?(?:\s+(\d{1,2}))?/i)
+          : naturalGajiMatch;
+
+        if (!match) {
+          await sendTelegramMessage(chatId, `Format: \`/setgaji <nominal> <tgl_gajian>\``, threadId);
+          return { ok: true };
+        }
+        const num = parseNominalString(match[1], match[2]);
+        const nextPayday = match[3] ? Math.min(28, Math.max(1, Number(match[3]))) : (profile?.paydayDate || 25);
+        const updated = await saveUserProfile(userId, {
+          ...(profile || {}),
+          monthlyIncome: num,
+          paydayDate: nextPayday,
+        });
+        await sendTelegramMessage(
+          chatId,
+          `Siap ${userCall}. Pendapatan diperbarui menjadi *${formatRupiah(updated.monthlyIncome)}* (Gajian tanggal *${updated.paydayDate}*).`,
+          threadId
+        );
+        return { ok: true, mode: "setgaji_done" };
+      }
+
+      // WAJIB KONFIGURASI
+      const isConfigured = profile && (Number(profile.monthlyIncome) > 0 || (profile.wallets || []).length > 0);
+      if (!isConfigured) {
+        const token = await createLoginToken(userId);
+        const loginUrl = `${appUrl()}/auth/verify?token=${token}`;
+        await sendTelegramMessage(
+          chatId,
+          `⚠️ *Pundi-pundi ${userCall} Belum Dikonfigurasi!*\nAtur di [Web Dashboard](${loginUrl}) atau ketik \`/setgaji 8jt 25\`.`,
+          threadId,
+          { inline_keyboard: [[{ text: "⚙️ Atur Pundi-pundi Sekarang", url: loginUrl }]] }
+        );
+        return { ok: true, note: "Unconfigured user blocked", _skipHistory: true };
+      }
+
+      const transactions = await getTransactions(userId, 250);
+      const analytics = computeAnalytics(profile, transactions);
+
+      // Bersihkan state tertunda yang sudah kedaluwarsa (>30 menit)
+      if (profile?.pendingWalletSelection && !isPendingFresh(profile.pendingWalletSelection)) {
+        profile.pendingWalletSelection = null;
+        await saveUserProfile(userId, { pendingWalletSelection: null });
+      }
+      if (profile?.pendingPastExpense && !isPendingFresh(profile.pendingPastExpense)) {
+        profile.pendingPastExpense = null;
+        await saveUserProfile(userId, { pendingPastExpense: null });
+      }
+
+      // Tangkap balasan teks NAMA DANA jika ada pendingWalletSelection yang sedang menunggu
+      if ((profile?.pendingWalletSelection?.items?.length || profile?.pendingWalletSelection?.transfers?.length) && !hasNominal && !photos) {
+        const cleanedWalletText = text
+          .replace(/^(?:pake|pakai|dari|dr|masuk(?:\s+ke)?|ke|via|pindah(?:\s+ke)?)\s+/i, "")
+          .replace(/\s+(?:aja|deh|ya|dong|lah|nih|bos|tuan|kak|bro)$/i, "")
+          .trim();
+        const matchedWallet = resolveWallet(profile, cleanedWalletText);
+        if (matchedWallet) {
+          const pending = profile.pendingWalletSelection;
+          if (pending.mode === "transfer" && pending.transfers?.length) {
+            await completePendingTransferSelection(userId, chatId, threadId, pending, matchedWallet, profile, transactions);
+            return { ok: true, mode: "transfer_wallet_text_saved", walletId: matchedWallet.id };
+          }
+          const resolvedItems = pending.items.map((it) =>
+            it.walletId ? it : { ...it, walletId: matchedWallet.id, walletName: matchedWallet.name, paymentMethod: matchedWallet.name }
+          );
+          await saveAndConfirmTransactions(userId, chatId, threadId, resolvedItems, profile, transactions, {
+            settleDebtId: pending.settleDebtId || null,
+            partialDebtSettlement: pending.partialDebtSettlement || null,
+            payBillId: pending.payBillId || null,
+          });
+          return { ok: true, mode: "wallet_text_reply_saved", walletId: matchedWallet.id };
         }
       }
-      const token = await createLoginToken(userId);
-      const reportUrl = `${appUrl()}/auth/verify?token=${token}&next=${encodeURIComponent(`/laporan?period=${report.period.key}`)}`;
-      const { text: reportText, replyMarkup } = buildPeriodTelegramReport(profile, report, reportUrl);
-      await sendTelegramMessage(chatId, reportText, threadId, replyMarkup);
-      return NextResponse.json({ ok: true, mode: "period_report", period: report.period.key });
-    }
 
-    // Command: /rekap
-    const isRekapRequest =
-      text === "/rekap" ||
-      text.startsWith("/rekap@") ||
-      lower === "rekap" ||
-      lower === "rekap dong" ||
-      lower === "cek rekap" ||
-      lower === "status keuangan";
+      // Tangkap balasan jam/waktu untuk catatan tanggal lampau yang tertunda
+      const isTimeReplyCandidate =
+        !hasNominal &&
+        !photos &&
+        hasTimeHint(text) &&
+        !lower.includes("?") &&
+        !lower.includes("berapa") &&
+        !lower.includes("boros") &&
+        !lower.includes("keluar") &&
+        !lower.includes("habis") &&
+        !lower.includes("rekap") &&
+        !lower.includes("analisis");
 
-    if (isRekapRequest) {
-      const rem = formatRupiah(analytics.budget.remainingBudget);
-      const safeDaily = formatRupiah(analytics.budget.safeDailySpend);
-      const todaySpent = formatRupiah(analytics.budget.todaySpent);
-      const totalIncome = analytics.budget.totalIncomeCycle || 0;
-      const days = analytics.cycle.daysRemaining;
+      if (isTimeReplyCandidate) {
+        const settleDebtId = profile?.pendingPastExpense?.settleDebtId || null;
+        const partialDebtSettlement = profile?.pendingPastExpense?.partialDebtSettlement || null;
+        const payBillId = profile?.pendingPastExpense?.payBillId || null;
+        let pendingItems = profile?.pendingPastExpense?.items || [];
+        if (pendingItems.length > 0) {
+          const updatedItems = applyTimeReplyToPendingItems(pendingItems, text);
+          if (updatedItems.some((it) => it.timeKnown === false)) {
+            await saveUserProfile(userId, {
+              pendingPastExpense: { items: updatedItems, settleDebtId, partialDebtSettlement, payBillId, createdAt: new Date().toISOString() },
+            });
+            await sendPendingPastExpensePrompt(chatId, threadId, updatedItems);
+            return { ok: true, mode: "pending_time_partial" };
+          }
+          await saveUserProfile(userId, { pendingPastExpense: null });
+          const res = await processParsedTransactions(userId, chatId, threadId, updatedItems, profile, transactions, {
+            settleDebtId,
+            partialDebtSettlement,
+            payBillId,
+          });
+          return { ok: true, ...res };
+        }
+      }
 
-      const walletLines = (profile.wallets || [])
-        .map((w) => `• ${walletEmoji(w)} ${w.name}: *${formatRupiah(w.balance)}*`)
-        .join("\n");
+      // Command: /saldo atau /surplus
+      if (
+        text === "/saldo" ||
+        text.startsWith("/saldo@") ||
+        text === "/surplus" ||
+        text.startsWith("/surplus@") ||
+        lower === "saldo" ||
+        lower === "cek saldo" ||
+        lower === "cek surplus" ||
+        lower === "surplus" ||
+        lower === "cek dana" ||
+        lower === "dompet"
+      ) {
+        const token = await createLoginToken(userId);
+        const loginUrl = `${appUrl()}/auth/verify?token=${token}`;
+        await sendTelegramMessage(chatId, buildWalletSummaryText(profile, analytics), threadId, {
+          inline_keyboard: [[{ text: "🔑 Buka Web Dashboard", url: loginUrl }]],
+        });
+        return { ok: true, mode: "fast_saldo_query" };
+      }
 
-      const incomeLine = totalIncome > 0 ? `• Pemasukan Siklus Ini: *+${formatRupiah(totalIncome)}*\n` : "";
-      const token = await createLoginToken(userId);
-      const loginUrl = `${appUrl()}/auth/verify?token=${token}`;
+      // Command: /reminder atau /tagihan
+      if (
+        text === "/reminder" ||
+        text.startsWith("/reminder@") ||
+        text === "/tagihan" ||
+        text.startsWith("/tagihan@") ||
+        lower === "reminder" ||
+        lower === "cek reminder" ||
+        lower === "cek tagihan" ||
+        lower === "tagihan" ||
+        lower === "tagihan bulanan"
+      ) {
+        const { text: remText, replyMarkup } = buildReminderTelegramMessage(profile, analytics, { onlyUrgent: false });
+        await sendTelegramMessage(chatId, remText, threadId, replyMarkup);
+        return { ok: true, mode: "fast_reminder_query" };
+      }
 
-      const rekap =
-        `📜 *Status Pundi-pundi (${days} Hari ke Gajian)*\n\n` +
-        `• Sisa Dana Harian Bersih: *${rem}*\n` +
-        `• Jatah Aman Harian: *${safeDaily}/hari*\n` +
-        `• Pengeluaran Hari Ini: *${todaySpent}*\n` +
-        incomeLine +
-        `• Needs vs Wants: *${analytics.leakDetector.needsPercent}% vs ${analytics.leakDetector.wantsPercent}%*\n\n` +
-        (walletLines ? `*Rincian Sumber Dana:*\n${walletLines}\n\n` : "") +
-        `_${analytics.message}_`;
+      // Command: /utang
+      if (
+        text === "/utang" ||
+        text.startsWith("/utang@") ||
+        text === "/piutang" ||
+        text.startsWith("/piutang@") ||
+        lower === "utang" ||
+        lower === "piutang" ||
+        lower === "utang piutang" ||
+        lower === "cek utang" ||
+        lower === "cek piutang" ||
+        lower === "cek utang piutang"
+      ) {
+        await sendTelegramMessage(chatId, buildDebtsListText(profile), threadId);
+        return { ok: true, mode: "fast_debts_query" };
+      }
 
-      await sendTelegramMessage(chatId, rekap, threadId, {
-        inline_keyboard: [[{ text: "🔑 Buka Web Dashboard", url: loginUrl }]],
-      });
-      return NextResponse.json({ ok: true });
-    }
+      // Command: /audit (petunjuk jika tanpa angka)
+      if (text === "/audit" || text.startsWith("/audit@")) {
+        const guide =
+          `🔍 *Audit Saldo (Cek Surplus / Gap)*\n\n` +
+          `Cukup ketik saldo asli di HP ${userCall} sekarang, contoh:\n` +
+          `\`audit bni 35k cash 273k saqu 1.313jt spaylater 0\`\n\n` +
+          `${agentMeta.name} akan langsung membandingkan saldo catatan vs saldo real dan menampilkan surplus/minus tiap dana.`;
+        await sendTelegramMessage(chatId, guide, threadId);
+        return { ok: true, mode: "audit_guide" };
+      }
 
-    // Command: /analisis
-    const isAnalysisRequest =
-      text === "/analisis" ||
-      text.startsWith("/analisis@") ||
-      text === "/analysis" ||
-      lower === "analisis" ||
-      lower.includes("analisis ku") ||
-      lower.includes("analisis dong") ||
-      lower.includes("paling boros di mana") ||
-      lower.includes("paling boros dimana") ||
-      lower.includes("evaluasi keuangan");
+      // Command: /laporan
+      if (
+        text === "/laporan" ||
+        text.startsWith("/laporan@") ||
+        text === "/report" ||
+        text.startsWith("/report@") ||
+        lower === "laporan" ||
+        lower === "laporan bulanan" ||
+        lower === "report bulanan" ||
+        lower === "laporan periode" ||
+        lower === "report sheet" ||
+        lower === "rekap bulanan"
+      ) {
+        return sendLaporanReply(userId, chatId, threadId, profile, transactions, "current");
+      }
 
-    if (isAnalysisRequest) {
-      const rem = formatRupiah(analytics.budget.remainingBudget);
-      const safeDaily = formatRupiah(analytics.budget.safeDailySpend);
-      const days = analytics.cycle.daysRemaining;
-      const spent = formatRupiah(analytics.budget.spent);
-      const statusIcon = analytics.status === "AMAN" ? "🟢" : analytics.status === "HATI_HATI" ? "🟡" : "🔴";
+      // Command: /rekap
+      if (
+        text === "/rekap" ||
+        text.startsWith("/rekap@") ||
+        lower === "rekap" ||
+        lower === "rekap dong" ||
+        lower === "cek rekap" ||
+        lower === "status keuangan"
+      ) {
+        return sendRekapReply(userId, chatId, threadId, profile, analytics);
+      }
 
-      const topCatLines = (analytics.categories || [])
-        .slice(0, 4)
-        .map((c) => `• ${c.category}: *${formatRupiah(c.spent)}* (${c.percent}%)`)
-        .join("\n");
+      // Command: /analisis
+      if (
+        text === "/analisis" ||
+        text.startsWith("/analisis@") ||
+        text === "/analysis" ||
+        lower === "analisis" ||
+        lower.includes("analisis ku") ||
+        lower.includes("analisis dong") ||
+        lower.includes("paling boros di mana") ||
+        lower.includes("paling boros dimana") ||
+        lower.includes("evaluasi keuangan")
+      ) {
+        return sendAnalisisReply(userId, chatId, threadId, profile, analytics, userCall);
+      }
 
-      const varLines = (analytics.variableAverages || [])
-        .filter((v) => v.total > 0)
-        .map((v) => `• ${v.label}: rata-rata *${formatRupiah(v.avgMonthly)}/bln*`)
-        .join("\n");
+      // Command & Natural Trigger: /gajian (Checklist Bagi Gaji)
+      if (
+        text === "/gajian" ||
+        text.startsWith("/gajian@") ||
+        lower === "gajian" ||
+        lower === "bagi gaji" ||
+        lower === "checklist gajian" ||
+        lower === "todo gajian" ||
+        lower === "alokasi gaji"
+      ) {
+        return sendGajianReply(userId, chatId, threadId, profile, analytics);
+      }
 
-      const token = await createLoginToken(userId);
-      const loginUrl = `${appUrl()}/auth/verify?token=${token}`;
+      // Command: Wishlist (/wishlist view & slash subcommands; bahasa santai ditangani AI NLU)
+      if (
+        text === "/wishlist" ||
+        /^\/wishlist@\S+$/i.test(text) ||
+        lower === "wishlist" ||
+        lower === "cek wishlist" ||
+        lower === "daftar wishlist" ||
+        lower === "list wishlist" ||
+        lower === "lihat wishlist"
+      ) {
+        return sendWishlistViewReply(userId, chatId, threadId, profile);
+      }
 
-      const reply =
-        `📊 *Laporan Analisis Finansial Tuan*\n\n` +
-        `${statusIcon} *Status: ${analytics.status}*\n` +
-        `_${analytics.message}_\n\n` +
-        `💰 *Siklus (${days} Hari ke Gajian)*\n` +
-        `• Sisa Dana Harian Bersih: *${rem}*\n` +
-        `• Terpakai Harian: *${spent}*\n` +
-        `• Jatah Aman: *${safeDaily}/hari*\n\n` +
-        `🛍️ *Kategori Terbesar:*\n${topCatLines || "• _Belum ada pengeluaran._"}` +
-        (varLines ? `\n\n⚡ *Rata-rata Rutin Variabel:*\n${varLines}` : "") +
-        `\n\n👉 [Buka Visual Web Dashboard Tuan](${loginUrl})`;
-
-      await sendTelegramMessage(chatId, reply, threadId, {
-        inline_keyboard: [[{ text: "🔑 Buka Web Dashboard Lengkap", url: loginUrl }]],
-      });
-      return NextResponse.json({ ok: true, mode: "fast_analysis_query" });
-    }
-
-    // Command & Natural Trigger: /gajian (Checklist Bagi Gaji)
-    const isGajianRequest =
-      text === "/gajian" ||
-      text.startsWith("/gajian@") ||
-      lower === "gajian" ||
-      lower === "bagi gaji" ||
-      lower === "checklist gajian" ||
-      lower === "todo gajian" ||
-      lower === "alokasi gaji";
-
-    if (isGajianRequest) {
-      const token = await createLoginToken(userId);
-      const webUrl = `${appUrl()}/auth/verify?token=${token}&next=${encodeURIComponent("/tabungan#gajian")}`;
-      const { text: pcText, replyMarkup } = buildPaydayChecklistTelegramMessage(profile, analytics, webUrl);
-      await sendTelegramMessage(chatId, pcText, threadId, replyMarkup);
-      return NextResponse.json({ ok: true, mode: "payday_checklist" });
-    }
-
-    // Command & Natural Trigger: Wishlist (/wishlist, tambah wishlist, beli wishlist)
-    const isWishlistView =
-      text === "/wishlist" ||
-      /^\/wishlist@\S+$/i.test(text) ||
-      lower === "wishlist" ||
-      lower === "cek wishlist" ||
-      lower === "daftar wishlist" ||
-      lower === "list wishlist" ||
-      lower === "lihat wishlist";
-
-    const addWishMatch = text.match(
-      /^(?:\/wishlist(?:@\S+)?\s+(?:tambah|add)|(?:tambah|masukin|masuk|catat|add|simpan)(?:kan)?(?:\s+ke)?\s+wishlist)\s+(.+)$/is
-    );
-    const buyWishMatch = text.match(
-      /^(?:\/wishlist(?:@\S+)?\s+beli|beli\s+wishlist|udah\s+beli\s+wishlist|wishlist\s+(.+?)\s+(?:udah\s+)?dibeli)(?:\s+(.+))?$/i
-    );
-
-    if (isWishlistView) {
-      const token = await createLoginToken(userId);
-      const wishUrl = `${appUrl()}/auth/verify?token=${token}&next=${encodeURIComponent("/tabungan#wishlist")}`;
-      await sendTelegramMessage(chatId, buildWishlistText(profile), threadId, {
-        inline_keyboard: [[{ text: "🛍️ Kelola Wishlist di Web", url: wishUrl }]],
-      });
-      return NextResponse.json({ ok: true, mode: "wishlist_view" });
-    }
-
-    if (addWishMatch) {
-      const rawBody = addWishMatch[1].trim();
-      const urlMatch = rawBody.match(/https?:\/\/[^\s)]+/i);
-      const url = urlMatch ? urlMatch[0] : "";
-      const withoutUrl = rawBody.replace(/https?:\/\/[^\s)]+/gi, " ").trim();
-      const price = parseAmount(withoutUrl);
-      const cleanName = withoutUrl
-        .replace(/(?:rp\.?\s*)?\d+(?:[.,]\d+)?\s*(?:jt|juta|rb|ribu|k)\b/gi, " ")
-        .replace(/(?:rp\.?\s*)?\b\d{1,3}(?:[.,]\d{3})+\b/gi, " ")
-        .replace(/(?:rp\.?\s*)?\b\d{4,12}\b/gi, " ")
-        .replace(/[=()]/g, " ")
-        .replace(/\b(?:harga|harganya|seharga|senilai|rp)\b/gi, " ")
-        .replace(/\s+/g, " ")
-        .trim();
-
-      if (!cleanName) {
+      const slashAddWish = text.match(/^\/wishlist(?:@\S+)?\s+(?:tambah|add)\s+(.+)$/is);
+      if (slashAddWish) {
+        const rawBody = slashAddWish[1].trim();
+        const urlMatch = rawBody.match(/https?:\/\/[^\s)]+/i);
+        const url = urlMatch ? urlMatch[0] : "";
+        const withoutUrl = rawBody.replace(/https?:\/\/[^\s)]+/gi, " ").trim();
+        const price = parseAmount(withoutUrl);
+        const cleanName = withoutUrl
+          .replace(/(?:rp\.?\s*)?\d+(?:[.,]\d+)?\s*(?:jt|juta|rb|ribu|k)\b/gi, " ")
+          .replace(/(?:rp\.?\s*)?\b\d{1,3}(?:[.,]\d{3})+\b/gi, " ")
+          .replace(/(?:rp\.?\s*)?\b\d{4,12}\b/gi, " ")
+          .replace(/[=()]/g, " ")
+          .replace(/\b(?:harga|harganya|seharga|senilai|rp)\b/gi, " ")
+          .replace(/\s+/g, " ")
+          .trim();
+        if (!cleanName) {
+          await sendTelegramMessage(chatId, `Format: \`/wishlist tambah Huawei Watch Fit 5 1.74jt https://...\``, threadId);
+          return { ok: true, mode: "wishlist_add_invalid" };
+        }
+        const { item } = await addWishlist(userId, { name: cleanName, price, url });
         await sendTelegramMessage(
           chatId,
-          `Format tambah wishlist:\n\`tambah wishlist Huawei Watch Fit 5 1.74jt https://...\``,
+          `🛍️ *Wishlist Ditambahkan!*\n• Item: *${item.name}*\n• Estimasi Harga: *${item.price > 0 ? formatRupiah(item.price) : "Belum diisi"}*` +
+            (item.url ? `\n• Link: ${item.url}` : ""),
           threadId
         );
-        return NextResponse.json({ ok: true, mode: "wishlist_add_invalid" });
+        return { ok: true, mode: "wishlist_added", wishId: item.id };
       }
 
-      const { item } = await addWishlist(userId, { name: cleanName, price, url });
-      await sendTelegramMessage(
-        chatId,
-        `🛍️ *Wishlist Ditambahkan!*\n` +
-          `• Item: *${item.name}*\n` +
-          `• Estimasi Harga: *${item.price > 0 ? formatRupiah(item.price) : "Belum diisi"}*` +
-          (item.url ? `\n• Link: ${item.url}` : ""),
-        threadId
-      );
-      return NextResponse.json({ ok: true, mode: "wishlist_added", wishId: item.id });
-    }
-
-    if (buyWishMatch) {
-      const queryPart = (buyWishMatch[1] || buyWishMatch[2] || "").trim();
-      const explicitWalletId = detectExplicitWalletId(queryPart, profile.wallets || [], { role: "source" });
-      const cleanQuery = queryPart
-        .replace(/\b(?:pake|pakai|via|dari|dengan)\s+(?:bank\s+saqu|saqu|bni|wondr|cash|tunai|shopeepay|spaylater|paylater)\b/gi, " ")
-        .replace(/\s+/g, " ")
-        .trim();
-
-      const matched = findOpenWishlist(profile, cleanQuery);
-      if (!matched) {
-        await sendTelegramMessage(
-          chatId,
-          `Item wishlist "${cleanQuery || queryPart}" tidak ditemukan.\n\n${buildWishlistText(profile)}`,
-          threadId
-        );
-        return NextResponse.json({ ok: true, mode: "wishlist_not_found" });
+      const slashBuyWish = text.match(/^\/wishlist(?:@\S+)?\s+beli\s+(.+)$/i);
+      if (slashBuyWish) {
+        const queryPart = slashBuyWish[1].trim();
+        const explicitWalletId = detectExplicitWalletId(queryPart, profile.wallets || [], { role: "source" });
+        const cleanQuery = queryPart
+          .replace(/\b(?:pake|pakai|via|dari|dengan)\s+(?:bank\s+saqu|saqu\s*utama|saqu|bni|wondr|cash|tunai|shopeepay|spaylater|paylater)\b/gi, " ")
+          .replace(/\s+/g, " ")
+          .trim();
+        const matched = findOpenWishlist(profile, cleanQuery);
+        if (!matched) {
+          await sendTelegramMessage(chatId, `Item wishlist "${cleanQuery || queryPart}" tidak ditemukan.\n\n${buildWishlistText(profile)}`, threadId);
+          return { ok: true, mode: "wishlist_not_found" };
+        }
+        if (explicitWalletId) {
+          const res = await buyWishlist(userId, matched.id, { walletId: explicitWalletId, logTx: true });
+          const w = res?.profile?.wallets?.find((x) => x.id === explicitWalletId);
+          await sendTelegramMessage(
+            chatId,
+            `🛍️ *Wishlist Terbeli!*\n• Item: *${res.item.name}*\n• Nominal: *${formatRupiah(res.payAmount)}*` +
+              (w ? `\n• Sumber Dana: ${walletEmoji(w)} *${w.name}* → Sisa *${formatRupiah(w.balance)}*` : ""),
+            threadId
+          );
+          return { ok: true, mode: "wishlist_bought_direct", wishId: matched.id };
+        }
+        await sendWishlistBuyPrompt(chatId, threadId, matched, profile);
+        return { ok: true, mode: "wishlist_buy_pick_wallet", wishId: matched.id };
       }
 
-      if (explicitWalletId) {
-        const res = await buyWishlist(userId, matched.id, { walletId: explicitWalletId, logTx: true });
-        const w = res?.profile?.wallets?.find((x) => x.id === explicitWalletId);
-        await sendTelegramMessage(
-          chatId,
-          `🛍️ *Wishlist Terbeli!*\n• Item: *${res.item.name}*\n• Nominal: *${formatRupiah(res.payAmount)}*` +
-            (w ? `\n• Sumber Dana: ${walletEmoji(w)} *${w.name}* → Sisa *${formatRupiah(w.balance)}*` : ""),
-          threadId
-        );
-        return NextResponse.json({ ok: true, mode: "wishlist_bought_direct", wishId: matched.id });
-      }
+      // Foto Struk / QRIS / Mutasi
+      if (photos && photos.length > 0) {
+        try {
+          const largestPhoto = photos[photos.length - 1];
+          const base64 = await fetchTelegramPhotoBase64(largestPhoto.file_id);
+          const items = (await parseReceiptImage(base64, "image/jpeg", text, profile.wallets || [])).map((it) => ({
+            ...it,
+            source: "telegram-photo",
+          }));
 
-      const unlocked = (profile.wallets || []).filter((w) => !w.locked);
-      const rows = [];
-      for (let i = 0; i < unlocked.length; i += 2) {
-        rows.push(
-          unlocked.slice(i, i + 2).map((w) => ({
-            text: `${walletEmoji(w)} ${w.name}`,
-            callback_data: `buy_wish:${matched.id}:${w.id}`,
-          }))
-        );
-      }
-      rows.push([{ text: "✅ Tandai Dibeli (Tanpa Potong Saldo)", callback_data: `buy_wish:${matched.id}:none` }]);
-      rows.push([{ text: "❌ Batal", callback_data: "buy_wish:cancel" }]);
+          const transferItems = items.filter((it) => it.type === "transfer" && Number(it.amount) > 0);
+          const regularItems = items.filter((it) => it.type !== "transfer");
 
-      await sendTelegramMessage(
-        chatId,
-        `🛍️ *Beli Wishlist: ${matched.name}* (${formatRupiah(matched.price)})\nPilih sumber dana untuk mencatat pengeluarannya:`,
-        threadId,
-        { inline_keyboard: rows }
-      );
-      return NextResponse.json({ ok: true, mode: "wishlist_buy_pick_wallet", wishId: matched.id });
-    }
-
-    // Foto Struk / QRIS / Mutasi
-    if (photos && photos.length > 0) {
-      try {
-        const largestPhoto = photos[photos.length - 1];
-        const base64 = await fetchTelegramPhotoBase64(largestPhoto.file_id);
-        const items = (await parseReceiptImage(base64, "image/jpeg", text, profile.wallets || [])).map((it) => ({
-          ...it,
-          source: "telegram-photo",
-        }));
-
-        const transferItems = items.filter((it) => it.type === "transfer" && Number(it.amount) > 0);
-        const regularItems = items.filter((it) => it.type !== "transfer");
-
-        let latestProfile = profile;
-        if (transferItems.length > 0) {
-          const trLines = [];
-          for (const tr of transferItems) {
-            const trRes = await transferBetweenWallets(
-              userId,
-              tr.fromWalletId || "saqu",
-              tr.toWalletId || "saqu_booster",
-              tr.amount
-            );
-            if (!trRes.error) {
-              latestProfile = trRes.profile;
-              trLines.push(
-                `• ${walletEmoji(trRes.fromWallet)} *${trRes.fromWallet.name}* → ${walletEmoji(trRes.toWallet)} *${trRes.toWallet.name}*: *${formatRupiah(trRes.amount)}*`
+          let latestProfile = profile;
+          if (transferItems.length > 0) {
+            const trLines = [];
+            for (const tr of transferItems) {
+              const trRes = await transferBetweenWallets(
+                userId,
+                tr.fromWalletId || "saqu",
+                tr.toWalletId || "saqu_booster",
+                tr.amount
+              );
+              if (!trRes.error) {
+                latestProfile = trRes.profile;
+                trLines.push(
+                  `• ${walletEmoji(trRes.fromWallet)} *${trRes.fromWallet.name}* → ${walletEmoji(trRes.toWallet)} *${trRes.toWallet.name}*: *${formatRupiah(trRes.amount)}*`
+                );
+              }
+            }
+            if (trLines.length > 0) {
+              await sendTelegramMessage(
+                chatId,
+                `🔁 *Transfer Internal Terdeteksi dari Mutasi* _(bukan pengeluaran)_:\n${trLines.join("\n")}`,
+                threadId
               );
             }
           }
-          if (trLines.length > 0) {
-            await sendTelegramMessage(
-              chatId,
-              `🔁 *Transfer Internal Terdeteksi dari Mutasi* _(bukan pengeluaran)_:\n${trLines.join("\n")}`,
-              threadId
+
+          if (regularItems.length > 0) {
+            const res = await processParsedTransactions(userId, chatId, threadId, regularItems, latestProfile, transactions);
+            return { ok: true, ...res, transfers: transferItems.length };
+          }
+          return { ok: true, mode: "photo_transfer_done", count: transferItems.length };
+        } catch (err) {
+          await sendTelegramMessage(chatId, `Maaf ${userCall}, struk gagal dibaca: ${err.message}`, threadId);
+          return { ok: true };
+        }
+      }
+
+      // Fast Queries: Kemarin / Hari ini (hanya jika bukan pertanyaan analitis seperti "paling boros apa ya?")
+      const isAnalyticalQuestion =
+        /\b(?:boros|paling|kenapa|mengapa|aman|mending|saran|rekomendasi|worth|cukup\s+ga|gimana|evaluasi|banding|bandingin|ngaruh)\b/i.test(lower);
+
+      const isPastQuery =
+        !hasNominal &&
+        !isAnalyticalQuestion &&
+        (lower.includes("kemarin") || lower.includes("kemaren") || lower.includes("tgl ") || lower.includes("tanggal ")) &&
+        (lower.includes("keluar") || lower.includes("habis") || lower.includes("berapa") || lower.includes("belanja") || lower.includes("rekap"));
+
+      if (isPastQuery) {
+        const { date: targetDate } = parseNaturalDate(text);
+        const startOfDay = startOfWibDay(targetDate);
+        const endOfDay = new Date(startOfDay.getTime() + 86_400_000);
+        const dayTxs = transactions.filter((t) => {
+          const d = new Date(t.createdAt);
+          return d >= startOfDay && d < endOfDay;
+        });
+        const daySpent = dayTxs.filter((t) => (t.type || "expense") !== "income").reduce((sum, t) => sum + (Number(t.amount) || 0), 0);
+        const dateName = targetDate.toLocaleDateString("id-ID", { weekday: "long", day: "numeric", month: "short", timeZone: "Asia/Jakarta" });
+        const lines = dayTxs.map((t) => `• ${t.type === "income" ? "💚 +" : ""}*${t.item}*: ${formatRupiah(t.amount)} (${t.walletName || t.category})`).join("\n");
+        const reply = dayTxs.length === 0
+          ? `Pada *${dateName}*, ${userCall} tidak mencatat transaksi.`
+          : `📊 *Transaksi ${dateName}*\n${lines}\n\n• Total Keluar: *${formatRupiah(daySpent)}*`;
+        await sendTelegramMessage(chatId, reply, threadId);
+        return { ok: true, mode: "fast_past_query" };
+      }
+
+      const isTodayQuery =
+        !hasNominal &&
+        !isAnalyticalQuestion &&
+        ((lower.includes("hari ini") && (lower.includes("keluar") || lower.includes("habis") || lower.includes("berapa") || lower.includes("belanja"))) ||
+          lower.includes("udah keluar berapa") ||
+          lower.includes("pengeluaran hari ini"));
+
+      if (isTodayQuery) {
+        const startOfToday = startOfWibDay(new Date());
+        const todayTxs = transactions.filter((t) => new Date(t.createdAt) >= startOfToday);
+        const lines = todayTxs.map((t) => `• ${t.type === "income" ? "💚 +" : ""}*${t.item}*: ${formatRupiah(t.amount)} (${t.walletName || t.category})`).join("\n");
+        const reply = todayTxs.length === 0
+          ? `Hari ini ${userCall} belum mencatat transaksi. Jatah aman: *${formatRupiah(analytics.budget.safeDailySpend)}*.`
+          : `📊 *Transaksi Hari Ini*\n${lines}\n\n• Total Keluar: *${formatRupiah(analytics.budget.todaySpent)}*\n• Sisa Jatah Hari Ini: *${formatRupiah(analytics.budget.todayRemaining)}*`;
+        await sendTelegramMessage(chatId, reply, threadId);
+        return { ok: true, mode: "fast_today_query" };
+      }
+
+      // ==========================================
+      // SMART LLM UNIFIED ROUTER
+      // ==========================================
+      const analysis = await analyzeUserMessage(text, profile, transactions, messageTime);
+
+      // 1. EXECUTE_OPS (Multi-op lengkap)
+      if (analysis.action === "EXECUTE_OPS") {
+        const debtUpdates = Array.isArray(analysis.debtUpdates) ? analysis.debtUpdates : [];
+        const txEdits = Array.isArray(analysis.txEdits) ? analysis.txEdits : [];
+        const newTxs = Array.isArray(analysis.transactions) ? analysis.transactions : [];
+        const rawTransfers = Array.isArray(analysis.transfers)
+          ? analysis.transfers.filter((t) => Number(t?.amount) > 0)
+          : [];
+        const wishlistUpdates = Array.isArray(analysis.wishlistUpdates) ? analysis.wishlistUpdates : [];
+        const installmentUpdates = Array.isArray(analysis.installmentUpdates) ? analysis.installmentUpdates : [];
+        const potUpdates = Array.isArray(analysis.potUpdates) ? analysis.potUpdates : [];
+        const paydayUpdates = Array.isArray(analysis.paydayUpdates) ? analysis.paydayUpdates : [];
+        const profileUpdates = analysis.profileUpdates && typeof analysis.profileUpdates === "object" ? analysis.profileUpdates : null;
+
+        const hasOtherNonTransferOps =
+          txEdits.length > 0 ||
+          newTxs.length > 0 ||
+          wishlistUpdates.length > 0 ||
+          installmentUpdates.length > 0 ||
+          potUpdates.length > 0 ||
+          paydayUpdates.length > 0 ||
+          Boolean(profileUpdates);
+
+        // Kasus khusus: 1 pelunasan/cicil utang-piutang saja -> pakai alur wallet picker interaktif
+        if (
+          debtUpdates.length === 1 &&
+          (debtUpdates[0]?.op === "settle" || debtUpdates[0]?.op === "partial_settle") &&
+          rawTransfers.length === 0 &&
+          !hasOtherNonTransferOps
+        ) {
+          const d = debtUpdates[0];
+          const matched = findOpenDebt(profile, d.person, d.type);
+          if (!matched) {
+            await sendTelegramMessage(chatId, `Tidak ditemukan utang/piutang terbuka atas nama *${d.person}*.\n\n${buildDebtsListText(profile)}`, threadId);
+            return { ok: true, mode: "debt_settle_not_found" };
+          }
+          const finalAmount = d.amount > 0 ? d.amount : matched.amount;
+          if (!finalAmount || finalAmount <= 0) {
+            await sendTelegramMessage(chatId, `Nominal *${matched.person}* belum diisi ${userCall}. Sebutkan nominalnya juga ya.`, threadId);
+            return { ok: true, mode: "debt_settle_need_amount" };
+          }
+          const isExplicitFull = /\b(?:lunas|lunasin|full|semua|beres|impas|ikhlas)\b/i.test(text);
+          const isPartial =
+            (d.op === "partial_settle" || (Number(matched.amount) > 0 && finalAmount < Number(matched.amount) && !isExplicitFull)) &&
+            Number(matched.amount) > 0 &&
+            finalAmount < Number(matched.amount);
+
+          const isPiutang = matched.type === "piutang";
+          const explicitW = (d.walletId || matched.targetWalletId) ? resolveWallet(profile, d.walletId || matched.targetWalletId) : null;
+          const txItem = {
+            type: isPiutang ? "income" : "expense",
+            amount: finalAmount,
+            item: isPartial
+              ? isPiutang
+                ? `Cicil piutang ${matched.person}`
+                : `Cicil utang ${matched.person}`
+              : isPiutang
+              ? `Pelunasan piutang ${matched.person}`
+              : `Bayar utang ${matched.person}`,
+            category: isPiutang ? "Pemasukan" : "Tagihan",
+            intent: isPiutang ? "INCOME" : "NEED",
+            walletId: explicitW?.id || "",
+            walletName: explicitW?.name || "",
+            paymentMethod: explicitW?.name || "QRIS",
+            createdAt: messageTime.toISOString(),
+            timeKnown: true,
+            notes: matched.note || "",
+            source: "telegram-debt",
+          };
+          const res = await processParsedTransactions(userId, chatId, threadId, [txItem], profile, transactions, {
+            settleDebtId: isPartial ? null : matched.id,
+            partialDebtSettlement: isPartial ? { debtId: matched.id, payAmount: finalAmount } : null,
+            extraNote: analysis.assistantNote || "",
+            customPrompt: isPiutang
+              ? `💚 *${isPartial ? "Cicilan" : "Pelunasan"} piutang ${matched.person} (${formatRupiah(finalAmount)}) masuk ke dana mana, ${userCall}?*`
+              : `🔻 *${isPartial ? "Cicil" : "Bayar"} utang ${matched.person} (${formatRupiah(finalAmount)}) pakai dana mana, ${userCall}?*`,
+          });
+          return { ok: true, ...res, partialDebt: isPartial };
+        }
+
+        let curProfile = profile;
+        const summaryLines = [];
+        const splitButtons = [];
+        const pendingWishBuys = [];
+
+        // 1a-pre. Pisahkan transfers yang sudah lengkap vs menunggu pilihan dompet
+        const readyTransfers = [];
+        const pendingTransfers = [];
+        for (const tr of rawTransfers) {
+          const fromW = tr.fromWalletId ? resolveWallet(curProfile, tr.fromWalletId) : null;
+          const toW = tr.toWalletId ? resolveWallet(curProfile, tr.toWalletId) : null;
+          const fromId = fromW?.id || "";
+          const toId = toW?.id || "";
+          if (fromId && toId) {
+            if (fromId === toId) {
+              summaryLines.push(`⚠️ Dompet asal dan tujuan sama (*${fromW.name}*).`);
+            } else {
+              readyTransfers.push({ fromWalletId: fromId, toWalletId: toId, amount: tr.amount, note: tr.note || "" });
+            }
+          } else if (fromId || toId) {
+            pendingTransfers.push({ fromWalletId: fromId, toWalletId: toId, amount: tr.amount, note: tr.note || "" });
+          }
+        }
+
+        const hasOnlyReadyTransfers =
+          readyTransfers.length > 0 &&
+          pendingTransfers.length === 0 &&
+          debtUpdates.length === 0 &&
+          !hasOtherNonTransferOps;
+
+        if (hasOnlyReadyTransfers) {
+          await executeAndConfirmTransfers(userId, chatId, threadId, readyTransfers);
+          return { ok: true, mode: "transfer_done", count: readyTransfers.length };
+        }
+
+        if (readyTransfers.length > 0) {
+          for (const tr of readyTransfers) {
+            const res = await transferBetweenWallets(userId, tr.fromWalletId, tr.toWalletId, tr.amount);
+            if (res.error) {
+              summaryLines.push(`⚠️ Pindah dana gagal: ${res.error}`);
+            } else {
+              curProfile = res.profile;
+              summaryLines.push(
+                `🔁 *${res.fromWallet.name}* → *${res.toWallet.name}*: *${formatRupiah(res.amount)}*${tr.note ? ` _(${tr.note})_` : ""}`
+              );
+            }
+          }
+        }
+
+        // 1a. Proses batch debtUpdates (add / set / settle / partial_settle / adjust / simplify / delete)
+        for (const d of debtUpdates) {
+          if (!d) continue;
+          const op = String(d.op || "upsert").toLowerCase();
+          if (op === "simplify") {
+            const sRes = await simplifyDebts(userId);
+            if (sRes?.profile) curProfile = sRes.profile;
+            if (sRes?.simplified?.length > 0) {
+              for (const s of sRes.simplified) {
+                summaryLines.push(
+                  s.resultType === "impas"
+                    ? `⚖️ Impas *${s.person}*: Piutang ${formatRupiah(s.prevPiutang)} − Utang ${formatRupiah(s.prevUtang)} → *LUNAS (Rp 0)*`
+                    : `⚖️ Impas *${s.person}*: Sisa ${s.resultType} *${formatRupiah(s.resultAmount)}*`
+                );
+              }
+            } else {
+              summaryLines.push(`ℹ️ Belum ada pasangan utang & piutang dengan nama yang sama untuk diimpaskan.`);
+            }
+            continue;
+          }
+
+          if (!d.person) continue;
+
+          if (op === "delete") {
+            const matched = findOpenDebt(curProfile, d.person, d.type);
+            if (matched) {
+              curProfile = await deleteDebt(userId, matched.id);
+              summaryLines.push(`🗑️ Hapus ${matched.type} *${matched.person}* (${matched.amount ? formatRupiah(matched.amount) : "?"})`);
+            } else {
+              summaryLines.push(`⚠️ ${d.type || "Utang/piutang"} *${d.person}* tidak ditemukan.`);
+            }
+          } else if (op === "adjust") {
+            const matched = findOpenDebt(curProfile, d.person, d.type);
+            if (matched && Number(d.delta) !== 0) {
+              const adj = await adjustDebtAmount(userId, matched.id, { delta: d.delta, reason: d.note || "" });
+              if (adj?.profile) curProfile = adj.profile;
+              if (adj?.mode === "settled") {
+                summaryLines.push(`✅ Sesuaikan ${matched.type} *${matched.person}*: *LUNAS (Rp 0)*`);
+              } else if (adj?.debt) {
+                summaryLines.push(
+                  `✏️ Sesuaikan ${adj.debt.type} *${adj.debt.person}*: ${formatRupiah(adj.prevAmount)} → *${formatRupiah(adj.debt.amount)}*`
+                );
+              }
+            } else {
+              summaryLines.push(`⚠️ ${d.type || "Utang/piutang"} *${d.person}* tidak ditemukan atau selisih 0.`);
+            }
+          } else if (op === "partial_settle" || op === "settle") {
+            const matched = findOpenDebt(curProfile, d.person, d.type);
+            if (!matched) {
+              summaryLines.push(`⚠️ ${d.type || "Utang/piutang"} *${d.person}* tidak ditemukan.`);
+              continue;
+            }
+            const payAmt = d.amount > 0 ? d.amount : matched.amount;
+            const isExplicitFull = /\b(?:lunas|lunasin|full|semua|beres|impas|ikhlas)\b/i.test(text);
+            const isPartial =
+              op === "partial_settle" ||
+              (payAmt > 0 && Number(matched.amount) > 0 && payAmt < Number(matched.amount) && !isExplicitFull);
+
+            const explicitW = d.walletId ? resolveWallet(curProfile, d.walletId) : null;
+            if (isPartial && payAmt > 0 && Number(matched.amount) > 0 && payAmt < Number(matched.amount)) {
+              const adj = await adjustDebtAmount(userId, matched.id, { delta: -payAmt, reason: d.note || "cicil" });
+              if (adj?.profile) curProfile = adj.profile;
+              if (explicitW) {
+                const isPiutang = matched.type === "piutang";
+                await addTransaction(userId, {
+                  type: isPiutang ? "income" : "expense",
+                  amount: payAmt,
+                  item: isPiutang ? `Cicil piutang ${matched.person}` : `Cicil utang ${matched.person}`,
+                  category: isPiutang ? "Pemasukan" : "Tagihan",
+                  intent: isPiutang ? "INCOME" : "NEED",
+                  walletId: explicitW.id,
+                  walletName: explicitW.name,
+                  paymentMethod: explicitW.name,
+                  createdAt: messageTime.toISOString(),
+                  source: "telegram-debt",
+                });
+                curProfile = await getUserProfile(userId);
+                summaryLines.push(
+                  `✅ Cicil ${matched.type} *${matched.person}* (${formatRupiah(payAmt)} • ${explicitW.name}) → Sisa *${formatRupiah(adj?.debt?.amount ?? 0)}*`
+                );
+              } else {
+                summaryLines.push(
+                  `✅ Cicil ${matched.type} *${matched.person}* (${formatRupiah(payAmt)}) → Sisa *${formatRupiah(adj?.debt?.amount ?? 0)}*`
+                );
+              }
+            } else {
+              const settled = await updateDebt(userId, matched.id, { status: "paid" });
+              if (settled?.profile) curProfile = settled.profile;
+              if (explicitW && payAmt > 0) {
+                const isPiutang = matched.type === "piutang";
+                await addTransaction(userId, {
+                  type: isPiutang ? "income" : "expense",
+                  amount: payAmt,
+                  item: isPiutang ? `Pelunasan piutang ${matched.person}` : `Bayar utang ${matched.person}`,
+                  category: isPiutang ? "Pemasukan" : "Tagihan",
+                  intent: isPiutang ? "INCOME" : "NEED",
+                  walletId: explicitW.id,
+                  walletName: explicitW.name,
+                  paymentMethod: explicitW.name,
+                  createdAt: messageTime.toISOString(),
+                  source: "telegram-debt",
+                });
+                curProfile = await getUserProfile(userId);
+                summaryLines.push(`✅ Lunas ${matched.type} *${matched.person}* (${formatRupiah(payAmt)} • ${explicitW.name})`);
+              } else {
+                summaryLines.push(`✅ Lunas ${matched.type} *${matched.person}* (${payAmt ? formatRupiah(payAmt) : "?"})`);
+              }
+            }
+          } else {
+            const amt = d.amountUnknown || !d.amount || d.amount <= 0 ? null : d.amount;
+            const res = await upsertDebt(userId, {
+              type: d.type || "utang",
+              person: d.person,
+              amount: amt,
+              note: d.note || "",
+              targetWalletId: d.walletId || "",
+              additive: op === "add",
+            });
+            curProfile = res.profile;
+            const tag = res.debt.type === "piutang" ? "🟢 Piutang" : "🔴 Utang";
+            const nextStr = res.debt.amount === null ? "_nominal ?_" : `*${formatRupiah(res.debt.amount)}*`;
+            if (res.mode === "added_amount") {
+              const prevStr = res.prevAmount === null ? "Rp 0" : formatRupiah(res.prevAmount);
+              summaryLines.push(`${tag} *${res.debt.person}*: ${prevStr} + ${formatRupiah(res.addedAmount)} → ${nextStr}`);
+            } else if (res.mode === "updated") {
+              const prevStr = res.prevAmount === null ? "?" : formatRupiah(res.prevAmount);
+              summaryLines.push(`${tag} *${res.debt.person}*: ${prevStr} → ${nextStr}`);
+            } else if (res.mode === "unchanged") {
+              summaryLines.push(`${tag} *${res.debt.person}*: tetap ${nextStr}`);
+            } else {
+              summaryLines.push(`${tag} *${res.debt.person}*: ${nextStr} _(baru)_`);
+            }
+          }
+        }
+
+        // 1b. Proses txEdits (edit nominal / split / pindah dompet / update metadata / hapus transaksi lama)
+        for (const e of txEdits) {
+          const targetTx = findTransaction(transactions, e.txId) || findTransaction(transactions, e.itemQuery);
+          if (!targetTx) {
+            summaryLines.push(`⚠️ Transaksi "${e.itemQuery || e.txId || "?"}" tidak ditemukan di riwayat terbaru.`);
+            continue;
+          }
+          const op = String(e.op || "edit").toLowerCase();
+          if (op === "delete") {
+            await deleteTransaction(userId, targetTx.id, { revertWallet: true });
+            curProfile = await getUserProfile(userId);
+            summaryLines.push(
+              `🗑️ Hapus *${targetTx.item}* (${formatRupiah(targetTx.amount)}${targetTx.walletName ? ` • saldo ${targetTx.walletName} dikembalikan` : ""})`
+            );
+          } else if (op === "change_wallet" && e.newWalletId) {
+            const res = await changeTransactionWallet(userId, targetTx.id, e.newWalletId);
+            if (res) {
+              curProfile = res.profile;
+              summaryLines.push(
+                `🔄 Pindah dana *${res.transaction.item}* (${formatRupiah(res.transaction.amount)}): ${targetTx.walletName || "-"} → *${res.wallet.name}*`
+              );
+            } else {
+              summaryLines.push(`⚠️ Dompet "${e.newWalletId}" tidak ditemukan untuk *${targetTx.item}*.`);
+            }
+          } else if (op === "split" && Number(e.newAmount) > 0) {
+            const res = await editTransactionAmount(userId, targetTx.id, e.newAmount, {
+              item: e.newItem || null,
+              notes: e.note || `Bagi dua dari ${formatRupiah(targetTx.amount)}`,
+              adjustWallet: false,
+            });
+            summaryLines.push(`✂️ Split *${targetTx.item}*: ${formatRupiah(res.oldAmount)} → *${formatRupiah(res.newAmount)}* _(porsi ${userCall})_`);
+            if (res.diff > 0) {
+              summaryLines.push(
+                `   ↳ Selisih *${formatRupiah(res.diff)}* belum mengubah saldo ${targetTx.walletName || "dompet"} — pilih status patungannya:`
+              );
+              if (targetTx.walletId) {
+                splitButtons.push([
+                  {
+                    text: `✅ Udah dibayar (+${formatRupiah(res.diff)} → ${targetTx.walletName || targetTx.walletId})`,
+                    callback_data: `split_refund:${targetTx.walletId}:${res.diff}`,
+                  },
+                ]);
+              }
+              splitButtons.push([
+                {
+                  text: `🧾 Belum bayar (Catat Piutang ${formatRupiah(res.diff)})`,
+                  callback_data: `split_debt:${targetTx.id}:${res.diff}`,
+                },
+              ]);
+              splitButtons.push([{ text: "👌 Biarkan Saldo Tetap", callback_data: "split_ignore" }]);
+            }
+          } else {
+            const hasAmountChange = Number(e.newAmount) > 0 && Number(e.newAmount) !== Number(targetTx.amount);
+            let latestTx = targetTx;
+            if (hasAmountChange) {
+              const res = await editTransactionAmount(userId, targetTx.id, e.newAmount, {
+                item: e.newItem ? cleanItemName(e.newItem) : null,
+                notes: e.note || null,
+                adjustWallet: true,
+              });
+              if (res?.transaction) latestTx = res.transaction;
+              curProfile = await getUserProfile(userId);
+              summaryLines.push(
+                `✏️ Revisi *${latestTx.item}*: ${formatRupiah(res.oldAmount)} → *${formatRupiah(res.newAmount)}*${targetTx.walletName ? ` _(saldo ${targetTx.walletName} disesuaikan)_` : ""}`
+              );
+            }
+
+            const metaPatch = {};
+            if (!hasAmountChange && e.newItem) metaPatch.item = cleanItemName(e.newItem).slice(0, 80);
+            if (e.newIntent) metaPatch.intent = e.newIntent;
+            if (e.newCategory) metaPatch.category = e.newCategory;
+            if (!hasAmountChange && e.note) metaPatch.notes = e.note;
+            if (e.newDateHint) {
+              metaPatch.createdAt = parseNaturalDate(e.newDateHint, messageTime).date.toISOString();
+              metaPatch.timeKnown = true;
+            }
+            if (Object.keys(metaPatch).length > 0) {
+              latestTx = (await updateTransaction(userId, targetTx.id, metaPatch)) || latestTx;
+            }
+            if (e.newWalletId && e.newWalletId !== targetTx.walletId) {
+              const wRes = await changeTransactionWallet(userId, targetTx.id, e.newWalletId);
+              if (wRes) {
+                curProfile = wRes.profile;
+                latestTx = wRes.transaction;
+              }
+            }
+            if (!hasAmountChange) {
+              const metaBits = [
+                e.newIntent ? `intent ${e.newIntent}` : "",
+                e.newCategory ? `kategori ${e.newCategory}` : "",
+                e.newItem ? `item "${latestTx.item}"` : "",
+                e.newWalletId ? `dompet ${latestTx.walletName || e.newWalletId}` : "",
+                e.newDateHint ? `waktu ${e.newDateHint}` : "",
+                e.note ? `catatan "${e.note}"` : "",
+              ].filter(Boolean);
+              summaryLines.push(
+                `✏️ Update *${latestTx.item}* (${formatRupiah(latestTx.amount)})${metaBits.length ? `: ${metaBits.join(", ")}` : ""}`
+              );
+            }
+          }
+        }
+
+        // 1b-2. Proses wishlistUpdates (add / buy / update / delete)
+        for (const w of wishlistUpdates) {
+          if (w.op === "add") {
+            const added = await addWishlist(userId, {
+              name: w.name,
+              price: w.price,
+              saved: w.saved,
+              url: w.url,
+              priority: w.priority || "medium",
+              note: w.note,
+            });
+            curProfile = added.profile;
+            summaryLines.push(
+              `🛍️ Tambah Wishlist *${added.item.name}*: *${added.item.price > 0 ? formatRupiah(added.item.price) : "harga belum diisi"}*`
+            );
+          } else {
+            const matched = findOpenWishlist(curProfile, w.wishlistId || w.name);
+            if (!matched) {
+              summaryLines.push(`⚠️ Wishlist "${w.name || w.wishlistId}" tidak ditemukan.`);
+              continue;
+            }
+            if (w.op === "delete") {
+              curProfile = await deleteWishlist(userId, matched.id);
+              summaryLines.push(`🗑️ Hapus Wishlist *${matched.name}*`);
+            } else if (w.op === "update") {
+              const patch = {};
+              if (w.price > 0) patch.price = w.price;
+              if (w.saved > 0) patch.saved = w.saved;
+              if (w.priority) patch.priority = w.priority;
+              if (w.url) patch.url = w.url;
+              if (w.note) patch.note = w.note;
+              const upd = await updateWishlist(userId, matched.id, patch);
+              if (upd?.profile) curProfile = upd.profile;
+              summaryLines.push(`✏️ Update Wishlist *${upd?.item?.name || matched.name}*: *${formatRupiah(upd?.item?.price ?? matched.price)}*`);
+            } else if (w.op === "buy") {
+              const explicitW = w.walletId ? resolveWallet(curProfile, w.walletId) : null;
+              if (explicitW) {
+                const res = await buyWishlist(userId, matched.id, {
+                  walletId: explicitW.id,
+                  amount: w.price > 0 ? w.price : null,
+                  logTx: true,
+                });
+                if (res?.profile) curProfile = res.profile;
+                const wAfter = curProfile.wallets.find((x) => x.id === explicitW.id);
+                summaryLines.push(
+                  `🛍️ Beli Wishlist *${res.item.name}* (${formatRupiah(res.payAmount)} • ${explicitW.name}${wAfter ? ` → sisa ${formatRupiah(wAfter.balance)}` : ""})`
+                );
+              } else {
+                pendingWishBuys.push(matched);
+              }
+            }
+          }
+        }
+
+        // 1b-3. Proses installmentUpdates (Piutang Cicilan Berjangka: pay / add / update / delete)
+        for (const it of installmentUpdates) {
+          if (it.op === "add") {
+            const added = await addInstallment(userId, {
+              person: it.person || "Anonim",
+              label: it.label || `Cicilan ${it.person || "Anonim"}`,
+              totalAmount: it.totalAmount || it.monthlyAmount * Math.max(1, it.totalMonths || 1),
+              monthlyAmount: it.monthlyAmount || it.amount,
+              totalMonths: it.totalMonths || 1,
+              dueDay: it.dueDay || 27,
+              targetWalletId: it.walletId || "",
+              note: it.note || "",
+            });
+            curProfile = added.profile;
+            summaryLines.push(
+              `📆 Tambah Cicilan *${added.installment.label}*: *${formatRupiah(added.installment.monthlyAmount)}*/bln (${added.installment.totalMonths} bln)`
+            );
+          } else {
+            const matched = findOpenInstallment(curProfile, it.installmentId || it.person || it.label);
+            if (!matched) {
+              summaryLines.push(`⚠️ Cicilan "${it.label || it.person || it.installmentId}" tidak ditemukan.`);
+              continue;
+            }
+            if (it.op === "delete") {
+              curProfile = await deleteInstallment(userId, matched.id);
+              summaryLines.push(`🗑️ Hapus Cicilan *${matched.label || matched.person}*`);
+            } else if (it.op === "update") {
+              const patch = {};
+              if (it.monthlyAmount > 0) patch.monthlyAmount = it.monthlyAmount;
+              if (it.totalAmount > 0) patch.totalAmount = it.totalAmount;
+              if (it.dueDay > 0) patch.dueDay = it.dueDay;
+              if (it.note) patch.note = it.note;
+              const upd = await updateInstallment(userId, matched.id, patch);
+              if (upd?.profile) curProfile = upd.profile;
+              summaryLines.push(`✏️ Update Cicilan *${matched.label || matched.person}*`);
+            } else {
+              const payW = (it.walletId || matched.targetWalletId)
+                ? resolveWallet(curProfile, it.walletId || matched.targetWalletId)
+                : null;
+              const res = await recordInstallmentPayment(userId, matched.id, {
+                amount: it.amount > 0 ? it.amount : null,
+                walletId: payW?.id || "",
+                logTx: true,
+                note: it.note || "",
+              });
+              if (res?.profile) curProfile = res.profile;
+              if (res?.alreadyPaid) {
+                summaryLines.push(`ℹ️ Cicilan *${matched.label || matched.person}* sudah lunas.`);
+              } else if (res?.installment) {
+                const upd = res.installment;
+                const rem = Math.max(0, (upd.totalAmount || 0) - (upd.paidAmount || 0));
+                const wAfter = payW ? curProfile.wallets.find((w) => w.id === payW.id) : null;
+                summaryLines.push(
+                  `✅ Cicilan *${upd.label || upd.person}*: +*${formatRupiah(res.payAmount)}* (${upd.paidCount}/${upd.totalMonths} bln${res.isDone ? " — LUNAS!" : `, sisa ${formatRupiah(rem)}`})` +
+                    (wAfter ? ` • *${wAfter.name}* kini *${formatRupiah(wAfter.balance)}*` : "")
+                );
+              }
+            }
+          }
+        }
+
+        // 1b-4. Proses potUpdates (Nabung ke Pos Tabungan)
+        for (const p of potUpdates) {
+          const targetPot = findSavingsPot(curProfile, p.potId || p.potName);
+          if (!targetPot) {
+            summaryLines.push(`⚠️ Pos tabungan "${p.potName || p.potId}" tidak ditemukan.`);
+            continue;
+          }
+          const res = await addToPot(userId, { id: targetPot.id }, p.amount);
+          if (!res?.pot) {
+            summaryLines.push(`⚠️ Gagal menyetor ke pos *${targetPot.name}*.`);
+            continue;
+          }
+          let fromWalletNote = "";
+          if (p.fromWalletId) {
+            const fromW = resolveWallet(curProfile, p.fromWalletId);
+            if (fromW && fromW.id !== targetPot.walletId) {
+              const adj = await adjustWalletBalance(userId, fromW.id, -p.amount);
+              if (adj?.profile) curProfile = adj.profile;
+              fromWalletNote = ` dari *${fromW.name}*`;
+            } else {
+              curProfile = await getUserProfile(userId);
+            }
+          } else {
+            curProfile = await getUserProfile(userId);
+          }
+          const pct = res.pot.target > 0 ? Math.min(100, Math.round((res.pot.saved / res.pot.target) * 100)) : 0;
+          summaryLines.push(
+            `💰 Nabung *${res.pot.name}*${fromWalletNote}: +*${formatRupiah(p.amount)}* → Terkumpul *${formatRupiah(res.pot.saved)}*${res.pot.target > 0 ? ` / ${formatRupiah(res.pot.target)} (${pct}%)` : ""}`
+          );
+        }
+
+        // 1b-5. Proses paydayUpdates (Centang Checklist Bagi Gaji)
+        if (paydayUpdates.length > 0) {
+          const curAnalytics = computeAnalytics(curProfile, transactions);
+          const pcItems = curAnalytics?.paydayChecklist?.items || [];
+          for (const pd of paydayUpdates) {
+            const q = String(pd.stepQuery || pd.stepId || "").toLowerCase().trim();
+            const step =
+              pcItems.find((x) => x.id === pd.stepId) ||
+              pcItems.find((x) => q && x.label.toLowerCase().includes(q)) ||
+              pcItems.find((x) => {
+                const words = q.split(/\s+/).filter((w) => w.length >= 3);
+                return words.some((w) => x.label.toLowerCase().includes(w));
+              });
+            if (!step) {
+              summaryLines.push(`⚠️ Item checklist gajian "${pd.stepQuery || pd.stepId}" tidak ditemukan.`);
+              continue;
+            }
+            const res = await executePaydayStep(userId, step.id, { applyWallet: true });
+            if (res?.profile) curProfile = res.profile;
+            if (res?.alreadyDone) {
+              summaryLines.push(`ℹ️ Checklist *${step.label}* sudah selesai sebelumnya.`);
+            } else if (res?.error) {
+              summaryLines.push(`⚠️ Checklist *${step.label}*: ${res.error}`);
+            } else if (res?.step) {
+              summaryLines.push(`✅ Checklist Gajian *${res.step.label}* (${formatRupiah(res.step.amount)}) selesai!`);
+            }
+          }
+        }
+
+        // 1b-6. Proses profileUpdates (gaji / tanggal gajian)
+        if (profileUpdates) {
+          const patch = {};
+          if (profileUpdates.monthlyIncome > 0) patch.monthlyIncome = profileUpdates.monthlyIncome;
+          if (profileUpdates.paydayDate >= 1 && profileUpdates.paydayDate <= 28) patch.paydayDate = profileUpdates.paydayDate;
+          if (Object.keys(patch).length > 0) {
+            curProfile = await saveUserProfile(userId, patch);
+            summaryLines.push(
+              `⚙️ Profil diperbarui: Gaji *${formatRupiah(curProfile.monthlyIncome)}* (Gajian tgl *${curProfile.paydayDate}*)`
             );
           }
         }
 
-        if (regularItems.length > 0) {
-          const res = await processParsedTransactions(userId, chatId, threadId, regularItems, latestProfile, transactions);
-          return NextResponse.json({ ok: true, ...res, transfers: transferItems.length });
+        if (summaryLines.length > 0) {
+          const assistantFooter = analysis.assistantNote ? `\n\n💬 _${analysis.assistantNote}_` : "";
+          await sendTelegramMessage(
+            chatId,
+            `✅ *Siap ${userCall}, perubahan sudah ${agentMeta.selfRef} catat:*\n\n${summaryLines.join("\n")}${assistantFooter}`,
+            threadId,
+            splitButtons.length ? { inline_keyboard: splitButtons } : null
+          );
         }
-        return NextResponse.json({ ok: true, mode: "photo_transfer_done", count: transferItems.length });
-      } catch (err) {
-        await sendTelegramMessage(chatId, `Maaf Tuan, struk gagal dibaca: ${err.message}`, threadId);
-        return NextResponse.json({ ok: true });
+
+        for (const matchedWish of pendingWishBuys) {
+          await sendWishlistBuyPrompt(chatId, threadId, matchedWish, curProfile);
+        }
+
+        if (pendingTransfers.length > 0) {
+          const latestProfile = summaryLines.length > 0 ? await getUserProfile(userId) : curProfile;
+          const latestTxs = summaryLines.length > 0 ? await getTransactions(userId, 250) : transactions;
+          let pendingItems = [];
+          let activeProfile = latestProfile;
+
+          if (newTxs.length > 0) {
+            const allReady = newTxs.every((s) => s.walletId && s.timeKnown !== false);
+            if (allReady) {
+              await saveAndConfirmTransactions(userId, chatId, threadId, newTxs, latestProfile, latestTxs);
+              activeProfile = await getUserProfile(userId);
+            } else {
+              pendingItems = newTxs;
+            }
+          }
+
+          await saveUserProfile(userId, {
+            pendingWalletSelection: {
+              mode: "transfer",
+              transfers: pendingTransfers,
+              items: pendingItems,
+              createdAt: new Date().toISOString(),
+            },
+          });
+          await sendTransferWalletPrompt(chatId, threadId, pendingTransfers, activeProfile, pendingItems);
+          return { ok: true, mode: "transfer_pending_wallet", count: pendingTransfers.length };
+        }
+
+        // 1c. Jika ada transaksi baru di pesan yang sama, catat sekalian
+        if (newTxs.length > 0) {
+          const latestProfile = summaryLines.length > 0 ? await getUserProfile(userId) : curProfile;
+          const latestTxs = summaryLines.length > 0 ? await getTransactions(userId, 250) : transactions;
+          const res = await processParsedTransactions(userId, chatId, threadId, newTxs, latestProfile, latestTxs, {
+            extraNote: summaryLines.length === 0 ? analysis.assistantNote || "" : "",
+          });
+          return {
+            ok: true,
+            mode: "execute_ops",
+            ...res,
+            transfers: readyTransfers.length,
+            debts: debtUpdates.length,
+            edits: txEdits.length,
+            wishlists: wishlistUpdates.length,
+            installments: installmentUpdates.length,
+            pots: potUpdates.length,
+          };
+        }
+
+        if (pendingWishBuys.length > 0 && summaryLines.length === 0) {
+          return { ok: true, mode: "wishlist_buy_pick_wallet", wishId: pendingWishBuys[0].id };
+        }
+
+        return {
+          ok: true,
+          mode: "execute_ops",
+          transfers: readyTransfers.length,
+          debts: debtUpdates.length,
+          edits: txEdits.length,
+          wishlists: wishlistUpdates.length,
+          installments: installmentUpdates.length,
+          pots: potUpdates.length,
+        };
       }
-    }
 
-    // Fast Queries: Kemarin / Hari ini / Gajian / Jam boros
-    const isPastQuery =
-      !hasNominal &&
-      (lower.includes("kemarin") || lower.includes("kemaren") || lower.includes("tgl ") || lower.includes("tanggal ")) &&
-      (lower.includes("keluar") || lower.includes("habis") || lower.includes("berapa") || lower.includes("belanja") || lower.includes("rekap"));
+      // 1d. Legacy fallback LOG_TRANSACTIONS
+      if (analysis.action === "LOG_TRANSACTIONS" && Array.isArray(analysis.transactions) && analysis.transactions.length > 0) {
+        const res = await processParsedTransactions(userId, chatId, threadId, analysis.transactions, profile, transactions);
+        return { ok: true, ...res };
+      }
 
-    if (isPastQuery) {
-      const { date: targetDate } = parseNaturalDate(text);
-      const startOfDay = startOfWibDay(targetDate);
-      const endOfDay = new Date(startOfDay.getTime() + 86_400_000);
-      const dayTxs = transactions.filter((t) => {
-        const d = new Date(t.createdAt);
-        return d >= startOfDay && d < endOfDay;
-      });
-      const daySpent = dayTxs.filter((t) => (t.type || "expense") !== "income").reduce((sum, t) => sum + (Number(t.amount) || 0), 0);
-      const dateName = targetDate.toLocaleDateString("id-ID", { weekday: "long", day: "numeric", month: "short", timeZone: "Asia/Jakarta" });
-      const lines = dayTxs.map((t) => `• ${t.type === "income" ? "💚 +" : ""}*${t.item}*: ${formatRupiah(t.amount)} (${t.walletName || t.category})`).join("\n");
-      const reply = dayTxs.length === 0
-        ? `Pada *${dateName}*, Tuan tidak mencatat transaksi.`
-        : `📊 *Transaksi ${dateName}*\n${lines}\n\n• Total Keluar: *${formatRupiah(daySpent)}*`;
-      await sendTelegramMessage(chatId, reply, threadId);
-      return NextResponse.json({ ok: true, mode: "fast_past_query" });
-    }
-
-    const isTodayQuery =
-      !hasNominal &&
-      ((lower.includes("hari ini") && (lower.includes("keluar") || lower.includes("habis") || lower.includes("berapa") || lower.includes("belanja"))) ||
-        lower.includes("udah keluar berapa") ||
-        lower.includes("pengeluaran hari ini"));
-
-    if (isTodayQuery) {
-      const startOfToday = startOfWibDay(new Date());
-      const todayTxs = transactions.filter((t) => new Date(t.createdAt) >= startOfToday);
-      const lines = todayTxs.map((t) => `• ${t.type === "income" ? "💚 +" : ""}*${t.item}*: ${formatRupiah(t.amount)} (${t.walletName || t.category})`).join("\n");
-      const reply = todayTxs.length === 0
-        ? `Hari ini Tuan belum mencatat transaksi. Jatah aman: *${formatRupiah(analytics.budget.safeDailySpend)}*.`
-        : `📊 *Transaksi Hari Ini*\n${lines}\n\n• Total Keluar: *${formatRupiah(analytics.budget.todaySpent)}*\n• Sisa Jatah Hari Ini: *${formatRupiah(analytics.budget.todayRemaining)}*`;
-      await sendTelegramMessage(chatId, reply, threadId);
-      return NextResponse.json({ ok: true, mode: "fast_today_query" });
-    }
-
-    // ==========================================
-    // SMART LLM UNIFIED ROUTER
-    // ==========================================
-    const analysis = await analyzeUserMessage(text, profile, transactions, messageTime);
-
-    // 1. EXECUTE_OPS (Multi-op: Transfers + Catat Transaksi + Batch Utang/Piutang + Edit/Split/Hapus Transaksi Lama)
-    if (analysis.action === "EXECUTE_OPS") {
-      const debtUpdates = Array.isArray(analysis.debtUpdates) ? analysis.debtUpdates : [];
-      const txEdits = Array.isArray(analysis.txEdits) ? analysis.txEdits : [];
-      const newTxs = Array.isArray(analysis.transactions) ? analysis.transactions : [];
-      const rawTransfers = Array.isArray(analysis.transfers)
-        ? analysis.transfers.filter((t) => Number(t?.amount) > 0)
-        : [];
-
-      // Kasus khusus: 1 pelunasan utang/piutang saja -> pakai alur wallet picker interaktif
-      if (debtUpdates.length === 1 && debtUpdates[0]?.op === "settle" && txEdits.length === 0 && newTxs.length === 0 && rawTransfers.length === 0) {
-        const d = debtUpdates[0];
-        const matched = findOpenDebt(profile, d.person, d.type);
-        if (!matched) {
-          await sendTelegramMessage(chatId, `Tidak ditemukan utang/piutang terbuka atas nama *${d.person}*.\n\n${buildDebtsListText(profile)}`, threadId);
-          return NextResponse.json({ ok: true, mode: "debt_settle_not_found" });
+      // 2. TRANSFER / BAYAR SPAYLATER (legacy single)
+      if (analysis.action === "TRANSFER" && analysis.transfer?.amount > 0) {
+        const tr = analysis.transfer;
+        const fromW = tr.fromWalletId ? resolveWallet(profile, tr.fromWalletId) : null;
+        const toW = tr.toWalletId ? resolveWallet(profile, tr.toWalletId) : null;
+        if (!fromW || !toW) {
+          if (fromW || toW) {
+            const pendingTransfers = [
+              {
+                fromWalletId: fromW?.id || "",
+                toWalletId: toW?.id || "",
+                amount: tr.amount,
+                note: tr.note || "",
+              },
+            ];
+            await saveUserProfile(userId, {
+              pendingWalletSelection: { mode: "transfer", transfers: pendingTransfers, items: [], createdAt: new Date().toISOString() },
+            });
+            await sendTransferWalletPrompt(chatId, threadId, pendingTransfers, profile);
+            return { ok: true, mode: "transfer_pending_wallet", count: 1 };
+          }
+          await sendTelegramMessage(chatId, `Maaf ${userCall}, dompet asal/tujuan tidak ditemukan.`, threadId);
+          return { ok: true, mode: "transfer_error" };
         }
-        const finalAmount = d.amount > 0 ? d.amount : matched.amount;
-        if (!finalAmount || finalAmount <= 0) {
-          await sendTelegramMessage(chatId, `Nominal *${matched.person}* belum diisi Tuan. Sebutkan nominalnya juga ya.`, threadId);
-          return NextResponse.json({ ok: true, mode: "debt_settle_need_amount" });
+        await executeAndConfirmTransfers(userId, chatId, threadId, [
+          { fromWalletId: fromW.id, toWalletId: toW.id, amount: tr.amount, note: tr.note || "" },
+        ]);
+        return { ok: true, mode: "transfer_done" };
+      }
+
+      // 3. AUDIT_BALANCE
+      if (analysis.action === "AUDIT_BALANCE" && Array.isArray(analysis.auditBalances) && analysis.auditBalances.length > 0) {
+        const audit = computeAuditDiff(profile, analysis.auditBalances);
+        if (audit.items.length === 0) {
+          await sendTelegramMessage(chatId, `Maaf ${userCall}, nama dompet tidak dikenali untuk diaudit.`, threadId);
+          return { ok: true, mode: "audit_empty" };
         }
-        const isPiutang = matched.type === "piutang";
-        const explicitW = (d.walletId || matched.targetWalletId) ? resolveWallet(profile, d.walletId || matched.targetWalletId) : null;
+
+        const lines = audit.items.map((it) => {
+          const icon = it.diff === 0 ? "✅" : it.diff > 0 ? "🟢" : "🔴";
+          const diffStr = it.diff === 0 ? "KLOP" : `${it.diff > 0 ? "Surplus +" : "Gap "}${formatRupiah(it.diff)}`;
+          return `${icon} *${it.walletName}*: Catatan ${formatRupiah(it.recorded)} → Real *${formatRupiah(it.actual)}* _(${diffStr})_`;
+        });
+
+        const hasAnyDiff = audit.items.some((it) => it.diff !== 0);
+        const totalLabel =
+          audit.totalDiff === 0
+            ? "✅ *Total 100% KLOP (Gap Rp 0)!*"
+            : audit.totalDiff > 0
+              ? `🟢 *Total Surplus:* *+${formatRupiah(audit.totalDiff)}*`
+              : `🔴 *Total Gap / Minus:* *${formatRupiah(audit.totalDiff)}*`;
+
+        let markup = null;
+        if (hasAnyDiff) {
+          await saveUserProfile(userId, {
+            pendingAuditAdjustment: { items: audit.items, createdAt: new Date().toISOString() },
+          });
+          markup = {
+            inline_keyboard: [
+              [
+                { text: "✅ Sesuaikan Saldo Sekarang", callback_data: "audit_apply" },
+                { text: "❌ Biarkan Dulu", callback_data: "audit_cancel" },
+              ],
+            ],
+          };
+        }
+
+        await sendTelegramMessage(
+          chatId,
+          `🔍 *Hasil Audit Saldo ${userCall}*\n\n${lines.join("\n")}\n\n${totalLabel}`,
+          threadId,
+          markup
+        );
+        return { ok: true, mode: "audit_result" };
+      }
+
+      // 4. BILL_PAID
+      if (analysis.action === "BILL_PAID" && analysis.billPayment?.billName) {
+        const bp = analysis.billPayment;
+        const fc = findFixedCost(profile, bp.billName);
+        if (!fc) {
+          await sendTelegramMessage(chatId, `Maaf ${userCall}, tagihan rutin "${bp.billName}" tidak ditemukan di daftar fixed costs.`, threadId);
+          return { ok: true, mode: "bill_not_found" };
+        }
+        const payAmt = bp.amount > 0 ? bp.amount : (fc.isSinkingFund && (fc.cycleMonths || 1) > 1 ? fc.amount * fc.cycleMonths : fc.amount);
+        const explicitW = bp.walletId ? resolveWallet(profile, bp.walletId) : null;
         const txItem = {
-          type: isPiutang ? "income" : "expense",
-          amount: finalAmount,
-          item: isPiutang ? `Pelunasan piutang ${matched.person}` : `Bayar utang ${matched.person}`,
-          category: isPiutang ? "Pemasukan" : "Tagihan",
-          intent: isPiutang ? "INCOME" : "NEED",
+          type: "expense",
+          amount: payAmt,
+          item: `Bayar ${fc.name.split("(")[0].trim()}`,
+          category: "Tagihan",
+          intent: "NEED",
           walletId: explicitW?.id || "",
           walletName: explicitW?.name || "",
           paymentMethod: explicitW?.name || "QRIS",
           createdAt: messageTime.toISOString(),
           timeKnown: true,
-          notes: matched.note || "",
-          source: "telegram-debt",
+          source: "telegram-bill",
         };
         const res = await processParsedTransactions(userId, chatId, threadId, [txItem], profile, transactions, {
-          settleDebtId: matched.id,
-          customPrompt: isPiutang
-            ? `💚 *Pelunasan piutang ${matched.person} masuk ke dana mana, Tuan?*`
-            : `🔻 *Bayar utang ${matched.person} pakai dana mana, Tuan?*`,
+          payBillId: fc.id,
+          customPrompt: `📌 *Bayar tagihan ${fc.name.split("(")[0].trim()} (${formatRupiah(payAmt)}) pakai dana mana, ${userCall}?*`,
         });
-        return NextResponse.json({ ok: true, ...res });
+        return { ok: true, ...res };
       }
 
-      let curProfile = profile;
-      const summaryLines = [];
-      const splitButtons = [];
+      // 5. BILL_QUERY
+      if (analysis.action === "BILL_QUERY") {
+        const { text: remText, replyMarkup } = buildReminderTelegramMessage(profile, analytics, { onlyUrgent: false });
+        await sendTelegramMessage(chatId, remText, threadId, replyMarkup);
+        return { ok: true, mode: "bill_query" };
+      }
 
-      // 1a-pre. Pisahkan transfers yang sudah lengkap vs menunggu pilihan dompet
-      const readyTransfers = [];
-      const pendingTransfers = [];
-      for (const tr of rawTransfers) {
-        const fromW = tr.fromWalletId ? resolveWallet(curProfile, tr.fromWalletId) : null;
-        const toW = tr.toWalletId ? resolveWallet(curProfile, tr.toWalletId) : null;
-        const fromId = fromW?.id || "";
-        const toId = toW?.id || "";
-        if (fromId && toId) {
-          if (fromId === toId) {
-            summaryLines.push(`⚠️ Dompet asal dan tujuan sama (*${fromW.name}*).`);
-          } else {
-            readyTransfers.push({ fromWalletId: fromId, toWalletId: toId, amount: tr.amount, note: tr.note || "" });
-          }
-        } else if (fromId || toId) {
-          pendingTransfers.push({ fromWalletId: fromId, toWalletId: toId, amount: tr.amount, note: tr.note || "" });
+      // 6. DEBT_QUERY
+      if (analysis.action === "DEBT_QUERY") {
+        await sendTelegramMessage(chatId, buildDebtsListText(profile), threadId);
+        return { ok: true, mode: "debt_query" };
+      }
+
+      // 7. WALLET_QUERY
+      if (analysis.action === "WALLET_QUERY") {
+        const wq = analysis.walletQuery || {};
+        const targetW = wq.walletId ? resolveWallet(profile, wq.walletId) : null;
+        if (targetW) {
+          await sendTelegramMessage(chatId, buildWalletHistoryText(targetW, transactions), threadId);
+          return { ok: true, mode: "wallet_history_query" };
         }
+        await sendTelegramMessage(chatId, buildWalletSummaryText(profile, analytics), threadId);
+        return { ok: true, mode: "wallet_all_query" };
       }
 
-      if (
-        readyTransfers.length > 0 &&
-        pendingTransfers.length === 0 &&
-        debtUpdates.length === 0 &&
-        txEdits.length === 0 &&
-        newTxs.length === 0
-      ) {
-        await executeAndConfirmTransfers(userId, chatId, threadId, readyTransfers);
-        return NextResponse.json({ ok: true, mode: "transfer_done", count: readyTransfers.length });
+      // 8. WISHLIST_QUERY / INSTALLMENT_QUERY / REKAP_QUERY / ANALISIS_QUERY / LAPORAN_QUERY / GAJIAN_QUERY / WEB_LINK / UNDO
+      if (analysis.action === "WISHLIST_QUERY") {
+        return sendWishlistViewReply(userId, chatId, threadId, profile);
+      }
+      if (analysis.action === "INSTALLMENT_QUERY") {
+        await sendTelegramMessage(chatId, buildInstallmentsText(profile, userCall), threadId);
+        return { ok: true, mode: "installment_query" };
+      }
+      if (analysis.action === "REKAP_QUERY") {
+        return sendRekapReply(userId, chatId, threadId, profile, analytics);
+      }
+      if (analysis.action === "ANALISIS_QUERY") {
+        return sendAnalisisReply(userId, chatId, threadId, profile, analytics, userCall);
+      }
+      if (analysis.action === "LAPORAN_QUERY") {
+        return sendLaporanReply(userId, chatId, threadId, profile, transactions, analysis.reportPeriod || "current");
+      }
+      if (analysis.action === "GAJIAN_QUERY") {
+        return sendGajianReply(userId, chatId, threadId, profile, analytics);
+      }
+      if (analysis.action === "WEB_LINK") {
+        return sendWebLinkReply(userId, chatId, threadId, userCall);
+      }
+      if (analysis.action === "UNDO") {
+        return sendUndoReply(userId, chatId, threadId, profile, agentMeta);
       }
 
-      if (readyTransfers.length > 0) {
-        for (const tr of readyTransfers) {
-          const res = await transferBetweenWallets(userId, tr.fromWalletId, tr.toWalletId, tr.amount);
-          if (res.error) {
-            summaryLines.push(`⚠️ Pindah dana gagal: ${res.error}`);
-          } else {
-            curProfile = res.profile;
-            summaryLines.push(
-              `🔁 *${res.fromWallet.name}* → *${res.toWallet.name}*: *${formatRupiah(res.amount)}*${tr.note ? ` _(${tr.note})_` : ""}`
-            );
-          }
-        }
+      // 9. CLARIFY
+      if (analysis.action === "CLARIFY") {
+        const q =
+          analysis.clarifyQuestion ||
+          `Boleh perjelas sedikit maksudnya ${userCall}? Mau dicatat sebagai pengeluaran, pemasukan, transfer, atau utang/piutang?`;
+        await sendTelegramMessage(chatId, q, threadId);
+        return { ok: true, mode: "clarify" };
       }
 
-      // 1a. Proses batch debtUpdates (upsert / settle / delete)
-      for (const d of debtUpdates) {
-        if (!d?.person) continue;
-        const op = String(d.op || "upsert").toLowerCase();
-        if (op === "delete") {
-          const matched = findOpenDebt(curProfile, d.person, d.type);
-          if (matched) {
-            curProfile = await deleteDebt(userId, matched.id);
-            summaryLines.push(`🗑️ Hapus ${matched.type} *${matched.person}* (${matched.amount ? formatRupiah(matched.amount) : "?"})`);
-          } else {
-            summaryLines.push(`⚠️ ${d.type || "Utang/piutang"} *${d.person}* tidak ditemukan.`);
-          }
-        } else if (op === "settle") {
-          const matched = findOpenDebt(curProfile, d.person, d.type);
-          if (matched) {
-            const payAmt = d.amount > 0 ? d.amount : matched.amount;
-            const settled = await updateDebt(userId, matched.id, { status: "paid" });
-            if (settled?.profile) curProfile = settled.profile;
-            const explicitW = d.walletId ? resolveWallet(curProfile, d.walletId) : null;
-            if (explicitW && payAmt > 0) {
-              const isPiutang = matched.type === "piutang";
-              await addTransaction(userId, {
-                type: isPiutang ? "income" : "expense",
-                amount: payAmt,
-                item: isPiutang ? `Pelunasan piutang ${matched.person}` : `Bayar utang ${matched.person}`,
-                category: isPiutang ? "Pemasukan" : "Tagihan",
-                intent: isPiutang ? "INCOME" : "NEED",
-                walletId: explicitW.id,
-                walletName: explicitW.name,
-                paymentMethod: explicitW.name,
-                createdAt: messageTime.toISOString(),
-                source: "telegram-debt",
-              });
-              curProfile = await getUserProfile(userId);
-              summaryLines.push(`✅ Lunas ${matched.type} *${matched.person}* (${formatRupiah(payAmt)} • ${explicitW.name})`);
-            } else {
-              summaryLines.push(`✅ Lunas ${matched.type} *${matched.person}* (${payAmt ? formatRupiah(payAmt) : "?"})`);
-            }
-          } else {
-            summaryLines.push(`⚠️ ${d.type || "Utang/piutang"} *${d.person}* tidak ditemukan.`);
-          }
-        } else {
-          const amt = d.amountUnknown || !d.amount || d.amount <= 0 ? null : d.amount;
-          const res = await upsertDebt(userId, {
-            type: d.type || "utang",
-            person: d.person,
-            amount: amt,
-            note: d.note || "",
-            targetWalletId: d.walletId || "",
-            additive: op === "add",
-          });
-          curProfile = res.profile;
-          const tag = res.debt.type === "piutang" ? "🟢 Piutang" : "🔴 Utang";
-          const nextStr = res.debt.amount === null ? "_nominal ?_" : `*${formatRupiah(res.debt.amount)}*`;
-          if (res.mode === "added_amount") {
-            const prevStr = res.prevAmount === null ? "Rp 0" : formatRupiah(res.prevAmount);
-            summaryLines.push(`${tag} *${res.debt.person}*: ${prevStr} + ${formatRupiah(res.addedAmount)} → ${nextStr}`);
-          } else if (res.mode === "updated") {
-            const prevStr = res.prevAmount === null ? "?" : formatRupiah(res.prevAmount);
-            summaryLines.push(`${tag} *${res.debt.person}*: ${prevStr} → ${nextStr}`);
-          } else if (res.mode === "unchanged") {
-            summaryLines.push(`${tag} *${res.debt.person}*: tetap ${nextStr}`);
-          } else {
-            summaryLines.push(`${tag} *${res.debt.person}*: ${nextStr} _(baru)_`);
-          }
-        }
-      }
+      // 10. ADVISOR
+      const cleanQuestion = text.replace(/^\/(?:tanya|ask|advisor)\s*/i, "").trim();
+      const advResult = await askFinancialAdvisor(cleanQuestion, profile, analytics, transactions);
+      await addAdvisorHistory(userId, { question: cleanQuestion, reply: advResult.reply, verdict: advResult.verdict });
+      await sendTelegramMessage(chatId, advResult.reply, threadId);
+      return { ok: true, mode: "advisor" };
+    };
 
-      // 1b. Proses txEdits (edit nominal / split bill / pindah dompet / hapus transaksi lama)
-      for (const e of txEdits) {
-        const targetTx = findTransaction(transactions, e.txId) || findTransaction(transactions, e.itemQuery);
-        if (!targetTx) {
-          summaryLines.push(`⚠️ Transaksi "${e.itemQuery || e.txId || "?"}" tidak ditemukan di riwayat terbaru.`);
-          continue;
-        }
-        const op = String(e.op || "edit").toLowerCase();
-        if (op === "delete") {
-          await deleteTransaction(userId, targetTx.id, { revertWallet: true });
-          summaryLines.push(
-            `🗑️ Hapus *${targetTx.item}* (${formatRupiah(targetTx.amount)}${targetTx.walletName ? ` • saldo ${targetTx.walletName} dikembalikan` : ""})`
-          );
-        } else if (op === "change_wallet" && e.newWalletId) {
-          const res = await changeTransactionWallet(userId, targetTx.id, e.newWalletId);
-          if (res) {
-            curProfile = res.profile;
-            summaryLines.push(
-              `🔄 Pindah dana *${res.transaction.item}* (${formatRupiah(res.transaction.amount)}): ${targetTx.walletName || "-"} → *${res.wallet.name}*`
-            );
-          } else {
-            summaryLines.push(`⚠️ Dompet "${e.newWalletId}" tidak ditemukan untuk *${targetTx.item}*.`);
-          }
-        } else if (op === "split" && Number(e.newAmount) > 0) {
-          const res = await editTransactionAmount(userId, targetTx.id, e.newAmount, {
-            item: e.newItem || null,
-            notes: e.note || `Bagi dua dari ${formatRupiah(targetTx.amount)}`,
-            adjustWallet: false,
-          });
-          summaryLines.push(`✂️ Split *${targetTx.item}*: ${formatRupiah(res.oldAmount)} → *${formatRupiah(res.newAmount)}* _(porsi Tuan)_`);
-          if (res.diff > 0) {
-            summaryLines.push(
-              `   ↳ Selisih *${formatRupiah(res.diff)}* belum mengubah saldo ${targetTx.walletName || "dompet"} — pilih status patungannya:`
-            );
-            if (targetTx.walletId) {
-              splitButtons.push([
-                {
-                  text: `✅ Udah dibayar (+${formatRupiah(res.diff)} → ${targetTx.walletName || targetTx.walletId})`,
-                  callback_data: `split_refund:${targetTx.walletId}:${res.diff}`,
-                },
-              ]);
-            }
-            splitButtons.push([
-              {
-                text: `🧾 Belum bayar (Catat Piutang ${formatRupiah(res.diff)})`,
-                callback_data: `split_debt:${targetTx.id}:${res.diff}`,
-              },
-            ]);
-            splitButtons.push([{ text: "👌 Biarkan Saldo Tetap", callback_data: "split_ignore" }]);
-          }
-        } else if (Number(e.newAmount) > 0) {
-          const res = await editTransactionAmount(userId, targetTx.id, e.newAmount, {
-            item: e.newItem || null,
-            notes: e.note || null,
-            adjustWallet: true,
-          });
-          summaryLines.push(
-            `✏️ Revisi *${res.transaction.item}*: ${formatRupiah(res.oldAmount)} → *${formatRupiah(res.newAmount)}*${targetTx.walletName ? ` _(saldo ${targetTx.walletName} disesuaikan)_` : ""}`
-          );
-        }
-      }
-
-      if (summaryLines.length > 0) {
-        await sendTelegramMessage(
-          chatId,
-          `✅ *Siap Tuan, perubahan sudah hamba catat:*\n\n${summaryLines.join("\n")}`,
-          threadId,
-          splitButtons.length ? { inline_keyboard: splitButtons } : null
-        );
-      }
-
-      if (pendingTransfers.length > 0) {
-        const latestProfile = summaryLines.length > 0 ? await getUserProfile(userId) : curProfile;
-        const latestTxs = summaryLines.length > 0 ? await getTransactions(userId, 250) : transactions;
-        let pendingItems = [];
-        let activeProfile = latestProfile;
-
-        if (newTxs.length > 0) {
-          const allReady = newTxs.every((s) => s.walletId && s.timeKnown !== false);
-          if (allReady) {
-            await saveAndConfirmTransactions(userId, chatId, threadId, newTxs, latestProfile, latestTxs);
-            activeProfile = await getUserProfile(userId);
-          } else {
-            pendingItems = newTxs;
-          }
-        }
-
-        await saveUserProfile(userId, {
-          pendingWalletSelection: {
-            mode: "transfer",
-            transfers: pendingTransfers,
-            items: pendingItems,
-            createdAt: new Date().toISOString(),
-          },
-        });
-        await sendTransferWalletPrompt(chatId, threadId, pendingTransfers, activeProfile, pendingItems);
-        return NextResponse.json({ ok: true, mode: "transfer_pending_wallet", count: pendingTransfers.length });
-      }
-
-      // 1c. Jika ada transaksi baru di pesan yang sama, catat sekalian
-      if (newTxs.length > 0) {
-        const latestProfile = summaryLines.length > 0 ? await getUserProfile(userId) : curProfile;
-        const latestTxs = summaryLines.length > 0 ? await getTransactions(userId, 250) : transactions;
-        const res = await processParsedTransactions(userId, chatId, threadId, newTxs, latestProfile, latestTxs);
-        return NextResponse.json({
-          ok: true,
-          mode: "execute_ops",
-          ...res,
-          transfers: readyTransfers.length,
-          debts: debtUpdates.length,
-          edits: txEdits.length,
-        });
-      }
-
-      return NextResponse.json({
-        ok: true,
-        mode: "execute_ops",
-        transfers: readyTransfers.length,
-        debts: debtUpdates.length,
-        edits: txEdits.length,
-      });
+    const result = await replyLogStorage.run(sentLog, handleIncomingMessage);
+    if (result && result._skipHistory !== true && text && sentLog.length > 0) {
+      await appendChatHistory(userId, text, sentLog[sentLog.length - 1]).catch(() => {});
     }
-
-    // 1d. Legacy fallback LOG_TRANSACTIONS
-    if (analysis.action === "LOG_TRANSACTIONS" && Array.isArray(analysis.transactions) && analysis.transactions.length > 0) {
-      const res = await processParsedTransactions(userId, chatId, threadId, analysis.transactions, profile, transactions);
-      return NextResponse.json({ ok: true, ...res });
-    }
-
-    // 2. TRANSFER / BAYAR SPAYLATER
-    if (analysis.action === "TRANSFER" && analysis.transfer?.amount > 0) {
-      const tr = analysis.transfer;
-      const fromW = tr.fromWalletId ? resolveWallet(profile, tr.fromWalletId) : null;
-      const toW = tr.toWalletId ? resolveWallet(profile, tr.toWalletId) : null;
-      if (!fromW || !toW) {
-        if (fromW || toW) {
-          const pendingTransfers = [
-            {
-              fromWalletId: fromW?.id || "",
-              toWalletId: toW?.id || "",
-              amount: tr.amount,
-              note: tr.note || "",
-            },
-          ];
-          await saveUserProfile(userId, {
-            pendingWalletSelection: { mode: "transfer", transfers: pendingTransfers, items: [], createdAt: new Date().toISOString() },
-          });
-          await sendTransferWalletPrompt(chatId, threadId, pendingTransfers, profile);
-          return NextResponse.json({ ok: true, mode: "transfer_pending_wallet", count: 1 });
-        }
-        await sendTelegramMessage(chatId, `Maaf Tuan, dompet asal/tujuan tidak ditemukan.`, threadId);
-        return NextResponse.json({ ok: true, mode: "transfer_error" });
-      }
-      await executeAndConfirmTransfers(userId, chatId, threadId, [
-        { fromWalletId: fromW.id, toWalletId: toW.id, amount: tr.amount, note: tr.note || "" },
-      ]);
-      return NextResponse.json({ ok: true, mode: "transfer_done" });
-    }
-
-    // 3. AUDIT_BALANCE (Cek Surplus / Gap Saldo Riil vs Catatan)
-    if (analysis.action === "AUDIT_BALANCE" && Array.isArray(analysis.auditBalances) && analysis.auditBalances.length > 0) {
-      const audit = computeAuditDiff(profile, analysis.auditBalances);
-      if (audit.items.length === 0) {
-        await sendTelegramMessage(chatId, `Maaf Tuan, nama dompet tidak dikenali untuk diaudit.`, threadId);
-        return NextResponse.json({ ok: true, mode: "audit_empty" });
-      }
-
-      const lines = audit.items.map((it) => {
-        const icon = it.diff === 0 ? "✅" : it.diff > 0 ? "🟢" : "🔴";
-        const diffStr = it.diff === 0 ? "KLOP" : `${it.diff > 0 ? "Surplus +" : "Gap "}${formatRupiah(it.diff)}`;
-        return `${icon} *${it.walletName}*: Catatan ${formatRupiah(it.recorded)} → Real *${formatRupiah(it.actual)}* _(${diffStr})_`;
-      });
-
-      const hasAnyDiff = audit.items.some((it) => it.diff !== 0);
-      const totalLabel =
-        audit.totalDiff === 0
-          ? "✅ *Total 100% KLOP (Gap Rp 0)!*"
-          : audit.totalDiff > 0
-            ? `🟢 *Total Surplus:* *+${formatRupiah(audit.totalDiff)}*`
-            : `🔴 *Total Gap / Minus:* *${formatRupiah(audit.totalDiff)}*`;
-
-      let markup = null;
-      if (hasAnyDiff) {
-        await saveUserProfile(userId, {
-          pendingAuditAdjustment: { items: audit.items, createdAt: new Date().toISOString() },
-        });
-        markup = {
-          inline_keyboard: [
-            [
-              { text: "✅ Sesuaikan Saldo Sekarang", callback_data: "audit_apply" },
-              { text: "❌ Biarkan Dulu", callback_data: "audit_cancel" },
-            ],
-          ],
-        };
-      }
-
-      await sendTelegramMessage(
-        chatId,
-        `🔍 *Hasil Audit Saldo Tuan*\n\n${lines.join("\n")}\n\n${totalLabel}`,
-        threadId,
-        markup
-      );
-      return NextResponse.json({ ok: true, mode: "audit_result" });
-    }
-
-    // 4. BILL_PAID (Bayar Tagihan Tetap Rutin)
-    if (analysis.action === "BILL_PAID" && analysis.billPayment?.billName) {
-      const bp = analysis.billPayment;
-      const fc = findFixedCost(profile, bp.billName);
-      if (!fc) {
-        await sendTelegramMessage(chatId, `Maaf Tuan, tagihan rutin "${bp.billName}" tidak ditemukan di daftar fixed costs.`, threadId);
-        return NextResponse.json({ ok: true, mode: "bill_not_found" });
-      }
-      const payAmt = bp.amount > 0 ? bp.amount : (fc.isSinkingFund && (fc.cycleMonths || 1) > 1 ? fc.amount * fc.cycleMonths : fc.amount);
-      const explicitW = bp.walletId ? resolveWallet(profile, bp.walletId) : null;
-      const txItem = {
-        type: "expense",
-        amount: payAmt,
-        item: `Bayar ${fc.name.split("(")[0].trim()}`,
-        category: "Tagihan",
-        intent: "NEED",
-        walletId: explicitW?.id || "",
-        walletName: explicitW?.name || "",
-        paymentMethod: explicitW?.name || "QRIS",
-        createdAt: messageTime.toISOString(),
-        timeKnown: true,
-        source: "telegram-bill",
-      };
-      const res = await processParsedTransactions(userId, chatId, threadId, [txItem], profile, transactions, {
-        payBillId: fc.id,
-        customPrompt: `📌 *Bayar tagihan ${fc.name.split("(")[0].trim()} (${formatRupiah(payAmt)}) pakai dana mana, Tuan?*`,
-      });
-      return NextResponse.json({ ok: true, ...res });
-    }
-
-    // 5. BILL_QUERY (Cek Tagihan / Reminder / Surplus)
-    if (analysis.action === "BILL_QUERY") {
-      const { text: remText, replyMarkup } = buildReminderTelegramMessage(profile, analytics, { onlyUrgent: false });
-      await sendTelegramMessage(chatId, remText, threadId, replyMarkup);
-      return NextResponse.json({ ok: true, mode: "bill_query" });
-    }
-
-    // 6. DEBT_ADD
-    if (analysis.action === "DEBT_ADD" && analysis.debt?.person) {
-      const d = analysis.debt;
-      const amt = d.amountUnknown || !d.amount || d.amount <= 0 ? null : d.amount;
-      const { debt } = await addDebt(userId, {
-        type: d.type || "utang",
-        person: d.person,
-        amount: amt,
-        note: d.note || "",
-        targetWalletId: d.walletId || "",
-      });
-      const label = debt.type === "piutang" ? "🟢 Piutang (Uang di Orang)" : "🔴 Utang Tuan";
-      const amtText = debt.amount === null ? "_nominal belum jelas (?)_" : `*${formatRupiah(debt.amount)}*`;
-      await sendTelegramMessage(
-        chatId,
-        `🧾 *Catatan ${label} Ditambahkan:*\n• Nama: *${debt.person}*\n• Nominal: ${amtText}${debt.note ? `\n• Catatan: ${debt.note}` : ""}`,
-        threadId
-      );
-      return NextResponse.json({ ok: true, mode: "debt_added" });
-    }
-
-    // 7. DEBT_UPDATE
-    if (analysis.action === "DEBT_UPDATE" && analysis.debt?.person) {
-      const d = analysis.debt;
-      const matched = findOpenDebt(profile, d.person, d.type);
-      if (!matched) {
-        await sendTelegramMessage(chatId, `Tidak ditemukan utang/piutang terbuka atas nama *${d.person}*.\n\n${buildDebtsListText(profile)}`, threadId);
-        return NextResponse.json({ ok: true, mode: "debt_not_found" });
-      }
-      const nextAmt = d.amount > 0 ? d.amount : matched.amount;
-      const updated = await updateDebt(userId, matched.id, { amount: nextAmt, ...(d.note ? { note: d.note } : {}) });
-      await sendTelegramMessage(
-        chatId,
-        `✅ Catatan ${updated.debt.type} *${updated.debt.person}* diperbarui menjadi *${updated.debt.amount === null ? "?" : formatRupiah(updated.debt.amount)}*.`,
-        threadId
-      );
-      return NextResponse.json({ ok: true, mode: "debt_updated" });
-    }
-
-    // 8. DEBT_SETTLE
-    if (analysis.action === "DEBT_SETTLE" && analysis.debt?.person) {
-      const d = analysis.debt;
-      const matched = findOpenDebt(profile, d.person, d.type);
-      if (!matched) {
-        await sendTelegramMessage(chatId, `Tidak ditemukan utang/piutang terbuka atas nama *${d.person}*.\n\n${buildDebtsListText(profile)}`, threadId);
-        return NextResponse.json({ ok: true, mode: "debt_settle_not_found" });
-      }
-      const finalAmount = d.amount > 0 ? d.amount : matched.amount;
-      if (!finalAmount || finalAmount <= 0) {
-        await sendTelegramMessage(chatId, `Nominal *${matched.person}* belum diisi Tuan. Sebutkan nominalnya juga ya.`, threadId);
-        return NextResponse.json({ ok: true, mode: "debt_settle_need_amount" });
-      }
-
-      const isPiutang = matched.type === "piutang";
-      const explicitW = (d.walletId || matched.targetWalletId) ? resolveWallet(profile, d.walletId || matched.targetWalletId) : null;
-      const txItem = {
-        type: isPiutang ? "income" : "expense",
-        amount: finalAmount,
-        item: isPiutang ? `Pelunasan piutang ${matched.person}` : `Bayar utang ${matched.person}`,
-        category: isPiutang ? "Pemasukan" : "Tagihan",
-        intent: isPiutang ? "INCOME" : "NEED",
-        walletId: explicitW?.id || "",
-        walletName: explicitW?.name || "",
-        paymentMethod: explicitW?.name || "QRIS",
-        createdAt: messageTime.toISOString(),
-        timeKnown: true,
-        notes: matched.note || "",
-        source: "telegram-debt",
-      };
-
-      const res = await processParsedTransactions(userId, chatId, threadId, [txItem], profile, transactions, {
-        settleDebtId: matched.id,
-        customPrompt: isPiutang
-          ? `💚 *Pelunasan piutang ${matched.person} masuk ke dana mana, Tuan?*`
-          : `🔻 *Bayar utang ${matched.person} pakai dana mana, Tuan?*`,
-      });
-      return NextResponse.json({ ok: true, ...res });
-    }
-
-    // 9. DEBT_QUERY
-    if (analysis.action === "DEBT_QUERY") {
-      await sendTelegramMessage(chatId, buildDebtsListText(profile), threadId);
-      return NextResponse.json({ ok: true, mode: "debt_query" });
-    }
-
-    // 10. WALLET_QUERY
-    if (analysis.action === "WALLET_QUERY") {
-      const wq = analysis.walletQuery || {};
-      const targetW = wq.walletId ? resolveWallet(profile, wq.walletId) : null;
-      if (targetW) {
-        await sendTelegramMessage(chatId, buildWalletHistoryText(targetW, transactions), threadId);
-        return NextResponse.json({ ok: true, mode: "wallet_history_query" });
-      }
-      await sendTelegramMessage(chatId, buildWalletSummaryText(profile, analytics), threadId);
-      return NextResponse.json({ ok: true, mode: "wallet_all_query" });
-    }
-
-    // 11. ADVISOR
-    const cleanQuestion = text.replace(/^\/(?:tanya|ask|advisor)\s*/i, "").trim();
-    const advResult = await askFinancialAdvisor(cleanQuestion, profile, analytics, transactions);
-    await addAdvisorHistory(userId, { question: cleanQuestion, reply: advResult.reply, verdict: advResult.verdict });
-    await sendTelegramMessage(chatId, advResult.reply, threadId);
-    return NextResponse.json({ ok: true, mode: "advisor" });
+    const { _skipHistory, ...publicResult } = result || { ok: true };
+    return NextResponse.json(publicResult);
   } catch (err) {
     console.error("[Telegram Webhook] Error:", err);
     try {

@@ -8,6 +8,8 @@
     "build": "next build",
     "start": "next start -p 3000",
     "bot": "node --env-file=.env.local scripts/telegram-poll.mjs",
+    "test": "node --test tests/smoke/*.test.js",
+    "test:smoke:ai": "node --env-file=.env.local scripts/ai-smoke-test.mjs",
     "test:e2e": "playwright test"
   },
   "dependencies": {
