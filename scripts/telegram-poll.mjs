@@ -44,7 +44,8 @@ async function setupBotProfile() {
 
     const meRes = await fetch(`${API_BASE}/getMe`);
     const meJson = await meRes.json();
-    console.log(`[Diablo Bot] Aktif sebagai @${meJson?.result?.username} (Mode Local Polling + Firestore)`);
+    const dbBackend = process.env.DATABASE_URL ? "Neon Postgres" : "Firestore";
+    console.log(`[Diablo Bot] Aktif sebagai @${meJson?.result?.username} (Mode Local Polling + ${dbBackend})`);
   } catch (err) {
     console.error("[Diablo Bot] Setup error:", err.message);
   }

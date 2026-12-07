@@ -55,6 +55,9 @@
 }
 
 :root {
+  --font-heading: "Plus Jakarta Sans";
+  --font-sans: "IBM Plex Sans";
+  --font-mono: "IBM Plex Mono";
   --bg-canvas: #111922;
   --bg-surface: #17222e;
   --bg-elevated: #1e2c3b;

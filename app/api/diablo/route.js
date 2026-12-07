@@ -36,6 +36,7 @@ import {
   buildPeriodCsv,
 } from "@/lib/store";
 import { parseExpenseMessage, parseReceiptImage, askFinancialAdvisor } from "@/lib/diablo-ai";
+import { isNeonConfigured } from "@/lib/db";
 import { isFirebaseConfigured } from "@/lib/firebase-admin";
 import { readSession } from "@/lib/auth";
 
@@ -93,6 +94,8 @@ export async function GET(req) {
     const periodReport = periodParam ? computePeriodReport(profile, transactions, periodParam) : null;
 
     const systemStatus = {
+      database: isNeonConfigured() ? "neon-postgres" : isFirebaseConfigured() ? "firebase" : "local",
+      isNeon: isNeonConfigured(),
       isFirebase: isFirebaseConfigured(),
       isGemini: Boolean(process.env.GEMINI_API_KEY),
       isTelegram: Boolean(process.env.TELEGRAM_BOT_TOKEN),
