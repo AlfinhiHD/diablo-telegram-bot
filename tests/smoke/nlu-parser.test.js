@@ -11,11 +11,14 @@ import {
   resolveTimeWib,
   parseNaturalDate,
   applyTimeReplyToPendingItems,
+  applyWalletReplyToPendingItems,
   detectAllExplicitWalletIds,
   detectExplicitWalletId,
   normalizeParsedTransactions,
   normalizeParsedTransfers,
   parseLocalTransfersAndRemaining,
+  parseLocalAuditBalances,
+  parseLocalDebtPhrase,
   fallbackAnalyzeMessage,
   getSmartModels,
 } from "../../lib/diablo-ai.js";
@@ -292,4 +295,227 @@ test("10. getSmartModels prioritizes valid GEMINI_MODEL override and skips retir
     if (prev === undefined) delete process.env.GEMINI_MODEL;
     else process.env.GEMINI_MODEL = prev;
   }
+});
+
+test("11. detectAllExplicitWalletIds matches bank saqu sub-pockets & parenthesized wallet names accurately", () => {
+  const parenWallets = [
+    ...WALLETS.filter((w) => !w.id.startsWith("saqu")),
+    { id: "saqu", name: "Bank Saqu (Pos Kos)", balance: 663000, role: "saving", locked: false },
+    { id: "saqu_utama", name: "Bank Saqu (Utama)", balance: 1000000, role: "daily", locked: false },
+    { id: "saqu_booster", name: "Saqu Booster", balance: 133000, role: "saving", locked: false },
+    { id: "saqu_wishlist", name: "Saqu Wishlist", balance: 1780000, role: "saving", locked: false },
+    { id: "dana", name: "DANA (Tagihan)", balance: 85000, role: "daily", locked: false },
+  ];
+
+  assert.deepEqual(detectAllExplicitWalletIds("masuk bank saqu pos kos", parenWallets), ["saqu"]);
+  assert.deepEqual(detectAllExplicitWalletIds("taro ke bank saqu booster", parenWallets), ["saqu_booster"]);
+  assert.deepEqual(detectAllExplicitWalletIds("pakai Bank Saqu (Utama) aja", parenWallets), ["saqu_utama"]);
+  assert.deepEqual(detectAllExplicitWalletIds("bayar via DANA (Tagihan)", parenWallets), ["dana"]);
+});
+
+test("12. applyWalletReplyToPendingItems maps per-item, grouped, partial, fallback, ordinal, custom, and unpunctuated replies", () => {
+  const parenWallets = [
+    ...WALLETS.filter((w) => !w.id.startsWith("saqu")),
+    { id: "saqu", name: "Bank Saqu (Pos Kos)", balance: 663000, role: "saving", locked: false },
+    { id: "saqu_utama", name: "Bank Saqu (Utama)", balance: 1000000, role: "daily", locked: false },
+    { id: "saqu_booster", name: "Saqu Booster", balance: 133000, role: "saving", locked: false },
+    { id: "dana", name: "DANA (Tagihan)", balance: 85000, role: "daily", locked: false },
+  ];
+
+  const twoExpenses = [
+    { type: "expense", amount: 50000, item: "hokben makan", category: "Makan Pokok", intent: "NEED", walletId: "" },
+    { type: "expense", amount: 36500, item: "laundry", category: "Tagihan", intent: "NEED", walletId: "" },
+  ];
+  const screenshotRes = applyWalletReplyToPendingItems(twoExpenses, "laundry itu cash, hokben bank saqu", parenWallets);
+  assert.equal(screenshotRes.matchedAny, true);
+  assert.equal(screenshotRes.allResolved, true);
+  assert.equal(screenshotRes.items[0].walletId, "saqu_utama");
+  assert.equal(screenshotRes.items[1].walletId, "cash");
+
+  const threeItems = [
+    { type: "income", amount: 216340, item: "Pelunasan piutang Andani", category: "Pemasukan", intent: "INCOME", walletId: "" },
+    ...twoExpenses,
+  ];
+  const full3 = applyWalletReplyToPendingItems(
+    threeItems,
+    "andani bank saqu, laundry cash, hokben bank saqu",
+    parenWallets
+  );
+  assert.equal(full3.allResolved, true);
+  assert.deepEqual(full3.items.map((x) => x.walletId), ["saqu_utama", "saqu_utama", "cash"]);
+
+  const grouped = applyWalletReplyToPendingItems(threeItems, "hokben dan laundry cash, andani bank saqu", parenWallets);
+  assert.equal(grouped.allResolved, true);
+  assert.deepEqual(grouped.items.map((x) => x.walletId), ["saqu_utama", "cash", "cash"]);
+
+  const fallbackRes = applyWalletReplyToPendingItems(threeItems, "laundry cash, sisanya bni", parenWallets);
+  assert.equal(fallbackRes.allResolved, true);
+  assert.deepEqual(fallbackRes.items.map((x) => x.walletId), ["bni", "bni", "cash"]);
+
+  const partialRes = applyWalletReplyToPendingItems(threeItems, "laundry cash", parenWallets);
+  assert.equal(partialRes.matchedAny, true);
+  assert.equal(partialRes.allResolved, false);
+  assert.deepEqual(partialRes.items.map((x) => x.walletId), ["", "", "cash"]);
+
+  const singleRes = applyWalletReplyToPendingItems(twoExpenses, "pake bni aja bos", parenWallets);
+  assert.equal(singleRes.allResolved, true);
+  assert.deepEqual(singleRes.items.map((x) => x.walletId), ["bni", "bni"]);
+
+  const ordRes = applyWalletReplyToPendingItems(twoExpenses, "1 cash, 2 saqu", parenWallets);
+  assert.equal(ordRes.allResolved, true);
+  assert.deepEqual(ordRes.items.map((x) => x.walletId), ["cash", "saqu_utama"]);
+
+  const customRes = applyWalletReplyToPendingItems(twoExpenses, "laundry dana, hokben cash", parenWallets);
+  assert.equal(customRes.allResolved, true);
+  assert.deepEqual(customRes.items.map((x) => x.walletId), ["cash", "dana"]);
+
+  const noCommaRes = applyWalletReplyToPendingItems(twoExpenses, "laundry cash hokben bank saqu", parenWallets);
+  assert.equal(noCommaRes.allResolved, true);
+  assert.deepEqual(noCommaRes.items.map((x) => x.walletId), ["saqu_utama", "cash"]);
+});
+
+test("13. Multi-day section weekday resolution & normalizeParsedTransactions prevent cross-wallet leakage", () => {
+  const MON_REF = new Date("2026-12-07T07:15:00.000Z"); // Senin 7 Des 2026 14:15 WIB
+
+  assert.equal(toWibParts(parseNaturalDate("sabtu =", MON_REF).date).date, 5);
+  assert.equal(toWibParts(parseNaturalDate("minggu =", MON_REF).date).date, 6);
+  const seninToday = parseNaturalDate("senin =", MON_REF);
+  assert.equal(toWibParts(seninToday.date).date, 7);
+  assert.equal(seninToday.timeKnown, true);
+  assert.equal(toWibParts(parseNaturalDate("senin kemarin", MON_REF).date).date, 30);
+
+  const multiMsg = [
+    "sabtu =",
+    "- ayam bakar makan malem (90k = aku 50k dan andani utang ke aku 40k), aku keluarin pake bni",
+    "- terus beli rokok 39k malem pake cash",
+    "minggu =",
+    "- pagi beli soto 46k pake cash",
+    "- malemnya ayam rahardja 56k pake bni",
+    "senin =",
+    "- kopi pagi 14.710",
+    "- makan siang 17.1k",
+    "uangku sekarang ada :",
+    "saqu utama : 3.678.769",
+  ].join("\n");
+
+  const norm = normalizeParsedTransactions(
+    [
+      { type: "expense", amount: 50000, item: "ayam bakar", category: "Makan Pokok", intent: "NEED", walletId: "bni", dateHint: "sabtu" },
+      { type: "expense", amount: 39000, item: "rokok", category: "Jajan & Kopi", intent: "WANT", walletId: "cash", dateHint: "sabtu" },
+      { type: "expense", amount: 23500, item: "soto", category: "Makan Pokok", intent: "NEED", walletId: "cash", dateHint: "minggu" },
+      { type: "expense", amount: 28000, item: "ayam rahardja", category: "Makan Pokok", intent: "NEED", walletId: "bni", dateHint: "minggu" },
+      { type: "expense", amount: 14710, item: "kopi", category: "Jajan & Kopi", intent: "WANT", walletId: "bni", dateHint: "senin" },
+      { type: "expense", amount: 17100, item: "makan siang", category: "Makan Pokok", intent: "NEED", walletId: "", dateHint: "senin" },
+    ],
+    multiMsg,
+    parseNaturalDate(multiMsg, MON_REF).date,
+    false,
+    WALLETS,
+    MON_REF
+  );
+
+  assert.equal(norm.length, 6);
+  assert.equal(toWibParts(norm[0].createdAt).date, 5);
+  assert.equal(toWibParts(norm[0].createdAt).hour, 20);
+  assert.equal(norm[0].walletId, "bni");
+  assert.equal(toWibParts(norm[2].createdAt).date, 6);
+  assert.equal(toWibParts(norm[2].createdAt).hour, 8);
+  assert.equal(norm[2].walletId, "cash");
+  assert.equal(toWibParts(norm[3].createdAt).date, 6);
+  assert.equal(toWibParts(norm[3].createdAt).hour, 20);
+  assert.equal(norm[3].walletId, "bni");
+  // Monday items have today's date (7 Dec), timeKnown=true, and NO wallet hallucinated from earlier days or balance footer!
+  assert.equal(toWibParts(norm[4].createdAt).date, 7);
+  assert.equal(norm[4].timeKnown, true);
+  assert.equal(norm[4].walletId, "");
+  assert.equal(toWibParts(norm[5].createdAt).date, 7);
+  assert.equal(norm[5].timeKnown, true);
+  assert.equal(norm[5].walletId, "");
+});
+
+test("14. Cash withdrawal (tarik tunai / tarik atm) parses to transfer fromWallet -> cash", () => {
+  const local1 = parseLocalTransfersAndRemaining("terus tarik tunai 250k pake bni", WALLETS);
+  assert.equal(local1.transfers.length, 1);
+  assert.deepEqual(local1.transfers[0], {
+    fromWalletId: "bni",
+    toWalletId: "cash",
+    amount: 250000,
+    note: "tarik tunai",
+  });
+
+  const local2 = parseLocalTransfersAndRemaining("tarik atm 250k bni", WALLETS);
+  assert.equal(local2.transfers.length, 1);
+  assert.equal(local2.transfers[0].fromWalletId, "bni");
+  assert.equal(local2.transfers[0].toWalletId, "cash");
+  assert.equal(local2.transfers[0].amount, 250000);
+
+  const aiNorm = normalizeParsedTransfers(
+    [{ fromWalletId: "bni", toWalletId: "cash", amount: 250000, note: "tarik tunai" }],
+    "terus tarik tunai 250k pake bni",
+    WALLETS
+  );
+  assert.equal(aiNorm.length, 1);
+  assert.equal(aiNorm[0].fromWalletId, "bni");
+  assert.equal(aiNorm[0].toWalletId, "cash");
+});
+
+test("15. Casual debt directions, split-bills, and multi-pocket audit balances parse accurately offline", () => {
+  const d1 = parseLocalDebtPhrase("aku utang andani 231.8k", WALLETS);
+  assert.equal(d1.userTx, null);
+  assert.equal(d1.debt.type, "utang");
+  assert.equal(d1.debt.person, "Andani");
+  assert.equal(d1.debt.amount, 231800);
+  assert.equal(d1.debt.walletId, "");
+
+  const d2 = parseLocalDebtPhrase("- belanja (mirota 231.8k) itu utang ke andani", WALLETS);
+  assert.equal(d2.userTx, null);
+  assert.equal(d2.debt.type, "utang");
+  assert.equal(d2.debt.person, "Andani");
+  assert.equal(d2.debt.amount, 231800);
+
+  const d3 = parseLocalDebtPhrase(
+    "- ayam bakar makan malem (90k = aku 50k dan andani utang ke aku 40k), aku keluarin pake bni",
+    WALLETS,
+    new Date("2026-12-05T05:00:00.000Z"),
+    false
+  );
+  assert.equal(d3.userTx.amount, 50000);
+  assert.equal(d3.userTx.item, "ayam bakar");
+  assert.equal(d3.userTx.walletId, "bni");
+  assert.equal(d3.userTx.timeKnown, true);
+  assert.equal(d3.debt.type, "piutang");
+  assert.equal(d3.debt.person, "Andani");
+  assert.equal(d3.debt.amount, 40000);
+  assert.equal(d3.debt.walletId, "bni");
+
+  const d4 = parseLocalDebtPhrase(
+    "- malemnya ayam rahardja 56k (bagi dua juga aku sama andani, dan andani utang aku) pake bni",
+    WALLETS,
+    new Date("2026-12-06T05:00:00.000Z"),
+    false
+  );
+  assert.equal(d4.userTx.amount, 28000);
+  assert.equal(d4.userTx.item, "ayam rahardja");
+  assert.equal(d4.userTx.walletId, "bni");
+  assert.equal(d4.debt.type, "piutang");
+  assert.equal(d4.debt.person, "Andani");
+  assert.equal(d4.debt.amount, 28000);
+  assert.equal(d4.debt.walletId, "bni");
+
+  const auditText = [
+    "uangku sekarang ada :",
+    "bni = sesuai screenshot",
+    "cash = 166k",
+    "bank saqu =",
+    "- saqu utama : 3.678.769",
+    "- saku wishlist 1.776.738",
+    "- saku booster 143k",
+  ].join("\n");
+  const audits = parseLocalAuditBalances(auditText, WALLETS);
+  assert.deepEqual(audits, [
+    { walletId: "cash", actualBalance: 166000 },
+    { walletId: "saqu_utama", actualBalance: 3678769 },
+    { walletId: "saqu_wishlist", actualBalance: 1776738 },
+    { walletId: "saqu_booster", actualBalance: 143000 },
+  ]);
 });

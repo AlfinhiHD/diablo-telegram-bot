@@ -534,3 +534,258 @@ test("Flow 12: Compound multi-op + conversation memory + CLARIFY + persona + ana
   const webRes = await sendText("kirimin link buat liat grafik di web dong");
   assert.equal(webRes.mode, "web_dashboard_link");
 });
+
+test("Flow 13: Compound debt settle + expenses without wallets prompts picker -> partial multi-wallet reply -> callback completes all", async () => {
+  aiHandler = () => ({
+    action: "EXECUTE_OPS",
+    debtUpdates: [{ op: "settle", type: "piutang", person: "Andani" }],
+    transactions: [
+      { type: "expense", amount: 50000, item: "hokben makan", category: "Makan Pokok", intent: "NEED", walletId: "" },
+      { type: "expense", amount: 36500, item: "laundry", category: "Tagihan", intent: "NEED", walletId: "" },
+    ],
+  });
+
+  // Turn 1: combined message -> debt must NOT settle yet, all 3 wait for wallet selection
+  const r1 = await sendText("utang andani lunas\nmakan hokben makan malam 50k\nlaundry 36.5k");
+  assert.equal(r1.mode, "logger_pending_wallet");
+  assert.equal(r1.count, 3);
+
+  let p = await getUserProfile(TEST_UID);
+  assert.equal(p.debts.find((d) => d.person === "Andani").status, "open");
+  assert.equal(p.wallets.find((w) => w.id === "saqu_utama").balance, 2000000);
+  assert.equal(p.wallets.find((w) => w.id === "cash").balance, 250000);
+  assert.equal((await getTransactions(TEST_UID)).length, 0);
+
+  // Turn 2: partial per-item reply ("laundry itu cash, hokben bank saqu") leaves Andani income pending
+  const r2 = await sendText("laundry itu cash, hokben bank saqu");
+  assert.equal(r2.mode, "wallet_text_reply_partial");
+
+  const promptMsg = sentMessages.at(-1);
+  assert.match(promptMsg.text, /Masuk ke dana yang mana/i);
+  const btnTexts = (promptMsg.replyMarkup?.inline_keyboard || []).flat().map((b) => b.text);
+  assert.equal(btnTexts.some((t) => /SPayLater/i.test(t)), false);
+
+  p = await getUserProfile(TEST_UID);
+  assert.equal(p.debts.find((d) => d.person === "Andani").status, "open");
+  assert.equal((await getTransactions(TEST_UID)).length, 0);
+
+  // Turn 3: user taps Bank Saqu Utama for remaining Andani income -> saves all 3 & settles debt
+  const r3 = await sendCallback("pick_wallet:saqu_utama");
+  assert.equal(r3.mode, "wallet_picked_saved");
+
+  p = await getUserProfile(TEST_UID);
+  assert.equal(p.debts.find((d) => d.person === "Andani").status, "paid");
+  assert.equal(p.wallets.find((w) => w.id === "saqu_utama").balance, 2036000); // 2,000,000 + 86,000 - 50,000
+  assert.equal(p.wallets.find((w) => w.id === "cash").balance, 213500); // 250,000 - 36,500
+  assert.equal(p.pendingWalletSelection, null);
+
+  const txs = await getTransactions(TEST_UID);
+  assert.equal(txs.length, 3);
+  assert.equal(txs.find((t) => /Andani/i.test(t.item)).walletId, "saqu_utama");
+  assert.equal(txs.find((t) => /Andani/i.test(t.item)).type, "income");
+  assert.equal(txs.find((t) => /hokben/i.test(t.item)).walletId, "saqu_utama");
+  assert.equal(txs.find((t) => /laundry/i.test(t.item)).walletId, "cash");
+});
+
+test("Flow 14: Compound debt settle + expenses 1-turn reply, cancellation safety, and dual debt settle", async () => {
+  // 14a. Full 3-item reply completes in 1 turn
+  aiHandler = () => ({
+    action: "EXECUTE_OPS",
+    debtUpdates: [{ op: "settle", type: "piutang", person: "Andani" }],
+    transactions: [
+      { type: "expense", amount: 50000, item: "hokben makan", category: "Makan Pokok", intent: "NEED", walletId: "" },
+      { type: "expense", amount: 36500, item: "laundry", category: "Tagihan", intent: "NEED", walletId: "" },
+    ],
+  });
+  await sendText("utang andani lunas, hokben 50k, laundry 36.5k");
+  const rReply = await sendText("andani bank saqu, laundry itu cash, hokben bank saqu");
+  assert.equal(rReply.mode, "wallet_text_reply_saved");
+
+  let p = await getUserProfile(TEST_UID);
+  assert.equal(p.debts.find((d) => d.person === "Andani").status, "paid");
+  assert.equal(p.wallets.find((w) => w.id === "saqu_utama").balance, 2036000);
+  assert.equal(p.wallets.find((w) => w.id === "cash").balance, 213500);
+
+  // Reset seed state for 14b (cancellation safety)
+  await saveUserProfile(TEST_UID, createSeedProfile());
+  const txCountBeforeCancel = (await getTransactions(TEST_UID)).length;
+  aiHandler = () => ({
+    action: "EXECUTE_OPS",
+    debtUpdates: [{ op: "settle", type: "piutang", person: "Andani" }],
+    transactions: [{ type: "expense", amount: 25000, item: "bakmi", category: "Makan Pokok", intent: "NEED", walletId: "" }],
+  });
+  await sendText("utang andani lunas sm makan bakmi 25k");
+  const cancelRes = await sendText("gajadi");
+  assert.equal(cancelRes.mode, "pending_cancelled");
+
+  p = await getUserProfile(TEST_UID);
+  assert.equal(p.debts.find((d) => d.person === "Andani").status, "open");
+  assert.equal((await getTransactions(TEST_UID)).length, txCountBeforeCancel);
+
+  // 14c. Two debt settles at once (piutang Andani + utang Fahri) without wallets -> mapped per person
+  aiHandler = () => ({
+    action: "EXECUTE_OPS",
+    debtUpdates: [
+      { op: "settle", type: "piutang", person: "Andani" },
+      { op: "settle", type: "utang", person: "Fahri" },
+    ],
+  });
+  const rDual = await sendText("piutang andani lunas sm utang fahri jg lunas");
+  assert.equal(rDual.mode, "logger_pending_wallet");
+  assert.equal(rDual.count, 2);
+
+  const rDualReply = await sendText("andani saqu, fahri cash");
+  assert.equal(rDualReply.mode, "wallet_text_reply_saved");
+
+  p = await getUserProfile(TEST_UID);
+  assert.equal(p.debts.find((d) => d.person === "Andani").status, "paid");
+  assert.equal(p.debts.find((d) => d.person === "Fahri").status, "paid");
+  assert.equal(p.wallets.find((w) => w.id === "saqu_utama").balance, 2086000); // 2,000,000 + 86,000
+  assert.equal(p.wallets.find((w) => w.id === "cash").balance, 200000); // 250,000 - 50,000
+});
+
+test("Flow 15: Debt repayment ALWAYS prompts wallet picker (ignoring targetWalletId) + /utang renders settle & simplify buttons", async () => {
+  await saveUserProfile(TEST_UID, {
+    ...createSeedProfile(),
+    debts: [
+      { id: "d_ilham", type: "piutang", person: "Ilham", amount: 15000, note: "renang", status: "open", targetWalletId: "cash" },
+      { id: "d_andani_p", type: "piutang", person: "Andani", amount: 90500, note: "makan", status: "open", targetWalletId: "bni" },
+      { id: "d_andani_u", type: "utang", person: "Andani", amount: 231800, note: "mirota", status: "open", targetWalletId: "" },
+    ],
+  });
+
+  // 1. Repaying without specifying destination wallet MUST trigger picker even though targetWalletId="cash"
+  aiHandler = () => ({
+    action: "EXECUTE_OPS",
+    debtUpdates: [{ op: "settle", type: "piutang", person: "Ilham", amount: 15000, walletId: "" }],
+  });
+  const r1 = await sendText("ilham udah bayar utangnya");
+  assert.equal(r1.mode, "logger_pending_wallet");
+  assert.match(sentMessages.at(-1).text, /masuk ke dana mana/i);
+
+  const rPick = await sendCallback("pick_wallet:bni");
+  assert.equal(rPick.mode, "wallet_picked_saved");
+  let p = await getUserProfile(TEST_UID);
+  assert.equal(p.debts.find((d) => d.id === "d_ilham").status, "paid");
+  assert.equal(p.wallets.find((w) => w.id === "bni").balance, 515000); // 500,000 + 15,000
+
+  // 2. /utang shows inline settle + simplify buttons
+  const rUtang = await sendText("/utang");
+  assert.equal(rUtang.mode, "fast_debts_query");
+  const btns = (sentMessages.at(-1).replyMarkup?.inline_keyboard || []).flat();
+  assert.ok(btns.some((b) => b.callback_data === "debt_lunas:d_andani_u"));
+  assert.ok(btns.some((b) => b.callback_data === "debt_simplify"));
+
+  // 3. Tapping debt_simplify nets Andani (231,800 utang - 90,500 piutang = 141,300 utang)
+  const rSimp = await sendCallback("debt_simplify");
+  assert.equal(rSimp.mode, "debt_simplified");
+  p = await getUserProfile(TEST_UID);
+  const openAndani = p.debts.filter((d) => d.person === "Andani" && d.status !== "paid");
+  assert.equal(openAndani.length, 1);
+  assert.equal(openAndani[0].type, "utang");
+  assert.equal(openAndani[0].amount, 141300);
+
+  // 4. Tapping debt_lunas:<id> prompts wallet picker -> pick saqu_utama pays debt from Saqu Utama
+  const rLunasBtn = await sendCallback(`debt_lunas:${openAndani[0].id}`);
+  assert.equal(rLunasBtn.mode, "debt_lunas_pick_wallet");
+  await sendCallback("pick_wallet:saqu_utama");
+  p = await getUserProfile(TEST_UID);
+  assert.equal(p.debts.filter((d) => d.status !== "paid").length, 0);
+  assert.equal(p.wallets.find((w) => w.id === "saqu_utama").balance, 2000000 - 141300);
+});
+
+test("Flow 16: End-to-end multi-day recap with split-bills, tarik tunai, debts, missing Monday wallets, and combined audit", async () => {
+  await saveUserProfile(TEST_UID, {
+    ...createSeedProfile(),
+    wallets: [
+      { id: "bni", name: "BNI", balance: 1657723, role: "daily", locked: false },
+      { id: "cash", name: "Cash", balance: 84100, role: "daily", locked: false },
+      { id: "shopeepay", name: "ShopeePay", balance: -189720, role: "daily", locked: false },
+      { id: "saqu_utama", name: "Bank Saqu (Utama)", balance: 913500, role: "saving", locked: false },
+      { id: "saqu_wishlist", name: "Saqu Wishlist", balance: 1776155, role: "saving", locked: false },
+      { id: "saqu_booster", name: "Saqu Booster", balance: 132986, role: "saving", locked: false },
+      { id: "gotrade", name: "Gotrade", balance: 5000000, role: "emergency", locked: true },
+    ],
+    debts: [],
+  });
+
+  // Use offline fallback parser directly (aiHandler = null) to test full real-world multi-day message!
+  aiHandler = null;
+  const mondayUnix = Math.floor(new Date("2026-12-07T07:15:00.000Z").getTime() / 1000);
+  const fullMessage = [
+    "aku mau update pengeluaran :",
+    "sabtu =",
+    "- belanja (mirota 231.8k) itu utang ke andani",
+    "- ayam bakar makan malem (90k = aku 50k dan andani utang ke aku 40k), aku keluarin pake bni",
+    "- terus tarik tunai 250k pake bni",
+    "- terus beli rokok 39k malem pake cash",
+    "",
+    "minggu =",
+    "- pagi beli soto 46k (22.5k aku 22.5k andani utang ke aku) pake cash",
+    "- malemnya ayam rahardja 56k (bagi dua juga aku sama andani, dan andani utang aku) pake bni",
+    "",
+    "senin =",
+    "- kopi pagi 14.710",
+    "- makan siang 17.1k",
+    "",
+    "uangku sekarang ada :",
+    "bni = sesuai screenshot",
+    "cash = 166k",
+    "bank saqu =",
+    "- saqu utama : 3.678.769",
+    "- saku wishlist 1.776.738",
+    "- saku booster 143k",
+  ].join("\n");
+
+  const r1 = await sendText(fullMessage, mondayUnix);
+  assert.equal(r1.mode, "logger_pending_wallet");
+  assert.equal(r1.count, 6);
+
+  // Picker prompt should already show resolved wallets for Sat/Sun and leave Monday's 2 items unassigned
+  const pickMsg = sentMessages.at(-1).text;
+  assert.match(pickMsg, /kopi/i);
+  assert.match(pickMsg, /makan siang/i);
+
+  // User picks ShopeePay for Monday's 2 items -> saves all 6 txs AND automatically triggers audit comparison!
+  const r2 = await sendCallback("pick_wallet:shopeepay");
+  assert.equal(r2.mode, "wallet_picked_saved");
+
+  let p = await getUserProfile(TEST_UID);
+  assert.equal(p.wallets.find((w) => w.id === "bni").balance, 1261723);
+  assert.equal(p.wallets.find((w) => w.id === "cash").balance, 249100);
+  assert.equal(p.wallets.find((w) => w.id === "shopeepay").balance, -221530);
+
+  // Audit message should have been sent immediately after saving transactions
+  const auditMsg = sentMessages.at(-1);
+  assert.match(auditMsg.text, /Hasil Audit Saldo/i);
+  assert.ok(auditMsg.replyMarkup?.inline_keyboard?.flat().some((b) => b.callback_data === "audit_apply"));
+
+  // Apply real audit balances
+  await sendCallback("audit_apply");
+  p = await getUserProfile(TEST_UID);
+  assert.equal(p.wallets.find((w) => w.id === "bni").balance, 1261723);
+  assert.equal(p.wallets.find((w) => w.id === "cash").balance, 166000);
+  assert.equal(p.wallets.find((w) => w.id === "shopeepay").balance, -221530);
+  assert.equal(p.wallets.find((w) => w.id === "saqu_utama").balance, 3678769);
+  assert.equal(p.wallets.find((w) => w.id === "saqu_wishlist").balance, 1776738);
+  assert.equal(p.wallets.find((w) => w.id === "saqu_booster").balance, 143000);
+
+  // Verify transaction dates & net Andani debt after /utang -> debt_simplify
+  const txs = await getTransactions(TEST_UID, 20);
+  assert.equal(txs.length, 6);
+  const kopi = txs.find((t) => t.item === "kopi");
+  const soto = txs.find((t) => t.item === "soto");
+  const ayamBakar = txs.find((t) => t.item === "ayam bakar");
+  assert.equal(kopi.walletId, "shopeepay");
+  assert.equal(new Date(kopi.createdAt).toISOString().slice(0, 10), "2026-12-07");
+  assert.equal(soto.amount, 23500);
+  assert.equal(ayamBakar.amount, 50000);
+
+  await sendText("/utang", mondayUnix);
+  await sendCallback("debt_simplify");
+  p = await getUserProfile(TEST_UID);
+  const openAndani = p.debts.filter((d) => d.person === "Andani" && d.status !== "paid");
+  assert.equal(openAndani.length, 1);
+  assert.equal(openAndani[0].type, "utang");
+  assert.equal(openAndani[0].amount, 141300);
+});

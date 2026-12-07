@@ -56,6 +56,7 @@ import {
   parseNaturalDate,
   hasTimeHint,
   applyTimeReplyToPendingItems,
+  applyWalletReplyToPendingItems,
   detectExplicitWalletId,
   cleanItemName,
 } from "../../../../lib/diablo-ai.js";
@@ -293,22 +294,35 @@ async function clearInlineKeyboard(chatId, messageId) {
 }
 
 async function sendPendingPastExpensePrompt(chatId, threadId, items) {
-  const txDate = new Date(items[0]?.createdAt || Date.now());
-  const dayStr = txDate.toLocaleDateString("id-ID", {
-    weekday: "long",
-    day: "numeric",
-    month: "short",
-    timeZone: "Asia/Jakarta",
-  });
+  const dayKeys = [
+    ...new Set(
+      items.map((it) =>
+        new Date(it?.createdAt || Date.now()).toLocaleDateString("id-ID", {
+          weekday: "long",
+          day: "numeric",
+          month: "short",
+          timeZone: "Asia/Jakarta",
+        })
+      )
+    ),
+  ];
+  const headerDay = dayKeys.length === 1 ? `(${dayKeys[0]})` : "(tanggal lampau)";
 
   const itemLines = items.map((s) => {
     const isInc = s.type === "income";
-    const tStr = s.timeKnown !== false ? ` • ${formatWibClock(s.createdAt)} WIB` : " • _belum ada jam_";
+    const dStr = new Date(s?.createdAt || Date.now()).toLocaleDateString("id-ID", {
+      weekday: "short",
+      day: "numeric",
+      month: "short",
+      timeZone: "Asia/Jakarta",
+    });
+    const dateBit = dayKeys.length > 1 ? `${dStr} • ` : "";
+    const tStr = s.timeKnown !== false ? ` • ${dateBit}${formatWibClock(s.createdAt)} WIB` : ` • ${dateBit}_belum ada jam_`;
     return `• ${isInc ? "💚 +" : ""}*${s.item}*: ${formatRupiah(s.amount)} (${s.category} / ${s.intent}${tStr})`;
   });
 
   const promptMsg =
-    `⏳ *Tuan, catatan tanggal lampau (${dayStr}) wajib menyertakan waktu/jam agar tidak ada data jam kosong:*\n` +
+    `⏳ *Tuan, catatan tanggal lampau ${headerDay} wajib menyertakan waktu/jam agar tidak ada data jam kosong:*\n` +
     `${itemLines.join("\n")}\n\n` +
     `Pilih waktu di bawah atau balas langsung jamnya (misal: \`malem\`, \`jam 20.00\`):`;
 
@@ -331,8 +345,10 @@ async function sendPendingPastExpensePrompt(chatId, threadId, items) {
 
 /** Tampilkan tombol pilihan sumber/tujuan dana di bawah pesan laporan! */
 async function sendWalletSelectionPrompt(chatId, threadId, items, profile, extraLabel = "") {
-  const allIncome = items.every((it) => it.type === "income");
-  const allExpense = items.every((it) => (it.type || "expense") !== "income");
+  const missingItems = items.filter((it) => !it.walletId);
+  const targetItems = missingItems.length > 0 ? missingItems : items;
+  const allIncome = targetItems.every((it) => it.type === "income");
+  const allExpense = targetItems.every((it) => (it.type || "expense") !== "income");
   // Untuk pemasukan jangan tawarkan SPayLater; untuk pengeluaran tampilkan semua dompet tidak terkunci termasuk SPayLater
   const activeWallets = (profile?.wallets || []).filter(
     (w) => !w.locked && (!allIncome || w.role !== "credit")
@@ -349,7 +365,8 @@ async function sendWalletSelectionPrompt(chatId, threadId, items, profile, extra
   const itemLines = items.map((s) => {
     const isInc = s.type === "income";
     const prefix = isInc ? "💚 +" : "🔻 ";
-    const wTag = s.walletName ? ` [${s.walletName}]` : "";
+    const wName = s.walletName || (s.walletId ? resolveWallet(profile, s.walletId)?.name || s.walletId : "");
+    const wTag = wName ? ` ✅ [${wName}]` : "";
     return `• ${prefix}*${s.item}*: ${formatRupiah(s.amount)} (${s.category}${wTag})`;
   });
 
@@ -365,10 +382,15 @@ async function sendWalletSelectionPrompt(chatId, threadId, items, profile, extra
   }
   rows.push([{ text: "❌ Batal", callback_data: "pick_wallet:cancel" }]);
 
+  const hintText =
+    targetItems.length > 1
+      ? `_Klik salah satu dana di bawah (untuk semua), atau balas per item (misal: \`laundry cash, hokben saqu\`):_`
+      : `_Klik salah satu dana di bawah (atau balas nama dananya, misal \`bni\`, \`cash\`, \`saqu\`, \`spaylater\`):_`;
+
   const msg =
     `${header}\n` +
     `${itemLines.join("\n")}\n\n` +
-    `_Klik salah satu dana di bawah (atau balas nama dananya, misal \`bni\`, \`cash\`, \`saqu\`, \`spaylater\`):_`;
+    hintText;
 
   await sendTelegramMessage(chatId, msg, threadId, { inline_keyboard: rows });
 }
@@ -522,8 +544,14 @@ async function completePendingTransferSelection(userId, chatId, threadId, pendin
     await saveAndConfirmTransactions(userId, chatId, threadId, resolvedItems, freshProfile, transactions, {
       settleDebtId: pending.settleDebtId || null,
       partialDebtSettlement: pending.partialDebtSettlement || null,
+      debtSettlements: pending.debtSettlements || [],
       payBillId: pending.payBillId || null,
+      pendingAuditBalances: pending.pendingAuditBalances || [],
     });
+  } else if (Array.isArray(pending.pendingAuditBalances) && pending.pendingAuditBalances.length > 0) {
+    const freshProfile = trRes.profile || (await getUserProfile(userId));
+    const { call: userCall } = getAgentMeta(freshProfile);
+    await sendAuditBalancePrompt(userId, chatId, threadId, freshProfile, pending.pendingAuditBalances, userCall);
   }
 
   return { ok: true };
@@ -685,6 +713,91 @@ function buildDebtsListText(profile) {
   return text;
 }
 
+function buildDebtsReplyMarkup(profile) {
+  const debts = (profile?.debts || []).filter((d) => d.status !== "paid");
+  if (debts.length === 0) return null;
+
+  const rows = [];
+  const actionDebts = debts.slice(0, 6);
+  for (let i = 0; i < actionDebts.length; i += 2) {
+    rows.push(
+      actionDebts.slice(i, i + 2).map((d) => {
+        const amtLabel = d.amount > 0 ? ` (${formatCompactRp(d.amount)})` : "";
+        const prefix = d.type === "piutang" ? "💚 Terima:" : "🔻 Bayar:";
+        return {
+          text: `${prefix} ${String(d.person || "").slice(0, 12)}${amtLabel}`,
+          callback_data: `debt_lunas:${d.id}`,
+        };
+      })
+    );
+  }
+
+  const byPerson = new Map();
+  for (const d of debts) {
+    if (d.amount === null || Number(d.amount) <= 0) continue;
+    const key = String(d.person || "").toLowerCase().trim();
+    if (!key) continue;
+    const list = byPerson.get(key) || [];
+    list.push(d);
+    byPerson.set(key, list);
+  }
+  const canSimplify = Array.from(byPerson.values()).some((list) => {
+    const hasUtang = list.some((x) => x.type === "utang");
+    const hasPiutang = list.some((x) => x.type === "piutang");
+    return (hasUtang && hasPiutang) || list.length > 1;
+  });
+  if (canSimplify) {
+    rows.push([{ text: "⚖️ Impaskan Utang & Piutang", callback_data: "debt_simplify" }]);
+  }
+
+  return rows.length > 0 ? { inline_keyboard: rows } : null;
+}
+
+async function sendAuditBalancePrompt(userId, chatId, threadId, profile, auditBalances = [], userCall = "Tuan") {
+  const audit = computeAuditDiff(profile, auditBalances);
+  if (audit.items.length === 0) {
+    await sendTelegramMessage(chatId, `Maaf ${userCall}, nama dompet tidak dikenali untuk diaudit.`, threadId);
+    return { ok: true, mode: "audit_empty" };
+  }
+
+  const lines = audit.items.map((it) => {
+    const icon = it.diff === 0 ? "✅" : it.diff > 0 ? "🟢" : "🔴";
+    const diffStr = it.diff === 0 ? "KLOP" : `${it.diff > 0 ? "Surplus +" : "Gap "}${formatRupiah(it.diff)}`;
+    return `${icon} *${it.walletName}*: Catatan ${formatRupiah(it.recorded)} → Real *${formatRupiah(it.actual)}* _(${diffStr})_`;
+  });
+
+  const hasAnyDiff = audit.items.some((it) => it.diff !== 0);
+  const totalLabel =
+    audit.totalDiff === 0
+      ? "✅ *Total 100% KLOP (Gap Rp 0)!*"
+      : audit.totalDiff > 0
+        ? `🟢 *Total Surplus:* *+${formatRupiah(audit.totalDiff)}*`
+        : `🔴 *Total Gap / Minus:* *${formatRupiah(audit.totalDiff)}*`;
+
+  let markup = null;
+  if (hasAnyDiff) {
+    await saveUserProfile(userId, {
+      pendingAuditAdjustment: { items: audit.items, createdAt: new Date().toISOString() },
+    });
+    markup = {
+      inline_keyboard: [
+        [
+          { text: "✅ Sesuaikan Saldo Sekarang", callback_data: "audit_apply" },
+          { text: "❌ Biarkan Dulu", callback_data: "audit_cancel" },
+        ],
+      ],
+    };
+  }
+
+  await sendTelegramMessage(
+    chatId,
+    `🔍 *Hasil Audit Saldo ${userCall}*\n\n${lines.join("\n")}\n\n${totalLabel}`,
+    threadId,
+    markup
+  );
+  return { ok: true, mode: "audit_result" };
+}
+
 function buildWishlistText(profile) {
   const all = profile?.wishlists || [];
   const planned = all.filter((w) => w.status !== "bought");
@@ -752,7 +865,7 @@ async function saveAndConfirmTransactions(
   items,
   profile,
   existingTransactions = [],
-  { settleDebtId = null, partialDebtSettlement = null, payBillId = null, extraNote = "" } = {}
+  { settleDebtId = null, partialDebtSettlement = null, debtSettlements = [], payBillId = null, extraNote = "", pendingAuditBalances = [] } = {}
 ) {
   const savedItems = [];
   const updatedIds = new Set();
@@ -782,21 +895,42 @@ async function saveAndConfirmTransactions(
     }
   }
 
-  let debtStatusNote = "";
-  if (partialDebtSettlement?.debtId && partialDebtSettlement?.payAmount > 0) {
-    const adj = await adjustDebtAmount(userId, partialDebtSettlement.debtId, {
-      delta: -partialDebtSettlement.payAmount,
-      reason: "cicil/bayar sebagian",
-    });
-    if (adj?.mode === "settled") {
-      debtStatusNote = "✅ _Utang/piutang kini LUNAS (sisa Rp 0)._";
-    } else if (adj?.debt) {
-      debtStatusNote = `✅ _Cicilan dicatat! Sisa ${adj.debt.type} *${adj.debt.person}*: *${formatRupiah(adj.debt.amount)}*._`;
+  const settlementList =
+    Array.isArray(debtSettlements) && debtSettlements.length > 0
+      ? debtSettlements
+      : partialDebtSettlement?.debtId && partialDebtSettlement?.payAmount > 0
+        ? [{ ...partialDebtSettlement, isPartial: true }]
+        : settleDebtId
+          ? [{ debtId: settleDebtId, isPartial: false }]
+          : [];
+
+  const debtNotes = [];
+  for (const ds of settlementList) {
+    if (!ds?.debtId) continue;
+    if (ds.isPartial && ds.payAmount > 0) {
+      const adj = await adjustDebtAmount(userId, ds.debtId, {
+        delta: -ds.payAmount,
+        reason: ds.reason || "cicil/bayar sebagian",
+      });
+      if (adj?.mode === "settled") {
+        debtNotes.push(
+          adj?.debt?.person
+            ? `✅ _${adj.debt.type === "piutang" ? "Piutang" : "Utang"} *${adj.debt.person}* kini LUNAS (sisa Rp 0)._`
+            : "✅ _Utang/piutang kini LUNAS (sisa Rp 0)._"
+        );
+      } else if (adj?.debt) {
+        debtNotes.push(`✅ _Cicilan dicatat! Sisa ${adj.debt.type} *${adj.debt.person}*: *${formatRupiah(adj.debt.amount)}*._`);
+      }
+    } else {
+      const settled = await updateDebt(userId, ds.debtId, { status: "paid" });
+      if (settled?.debt) {
+        debtNotes.push(`✅ _Status ${settled.debt.type} *${settled.debt.person}* juga telah ditandai LUNAS._`);
+      } else {
+        debtNotes.push("✅ _Status utang/piutang juga telah ditandai LUNAS._");
+      }
     }
-  } else if (settleDebtId) {
-    await updateDebt(userId, settleDebtId, { status: "paid" });
-    debtStatusNote = "✅ _Status utang/piutang juga telah ditandai LUNAS._";
   }
+  const debtStatusNote = debtNotes.join("\n");
   if (payBillId) {
     await markFixedCostPaid(userId, payBillId, { logTx: false });
   }
@@ -812,10 +946,23 @@ async function saveAndConfirmTransactions(
   ];
   const updatedAnalytics = computeAnalytics(freshProfile, mergedTransactions);
 
+  const uniqueDayKeys = [
+    ...new Set(
+      savedItems.map((s) => {
+        const p = toWibParts(s.createdAt);
+        return `${p.year}-${p.month}-${p.date}`;
+      })
+    ),
+  ];
+  const isMultiDay = uniqueDayKeys.length > 1;
+
   const lines = savedItems.map((s) => {
     const isInc = s.type === "income";
     const showItemTime = savedItems.length > 1;
-    const itemTimeStr = showItemTime ? ` • ${formatWibClock(s.createdAt)} WIB` : "";
+    const itemDateStr = isMultiDay
+      ? `${new Date(s.createdAt).toLocaleDateString("id-ID", { day: "numeric", month: "short", timeZone: "Asia/Jakarta" })} `
+      : "";
+    const itemTimeStr = showItemTime ? ` • ${itemDateStr}${formatWibClock(s.createdAt)} WIB` : "";
     const wLabel = s.walletName ? ` • ${s.walletName}` : "";
     return `• ${isInc ? "💚 +" : ""}*${s.item}*: ${formatRupiah(s.amount)} (${s.category} / ${s.intent}${wLabel}${itemTimeStr})`;
   });
@@ -825,6 +972,7 @@ async function saveAndConfirmTransactions(
   const txDate = new Date(savedItems[0]?.createdAt || Date.now());
   const txWib = toWibParts(txDate);
   const isSameDay =
+    !isMultiDay &&
     txWib.year === nowWib.year &&
     txWib.month === nowWib.month &&
     txWib.date === nowWib.date;
@@ -838,7 +986,9 @@ async function saveAndConfirmTransactions(
   });
 
   let dateLabel = "";
-  if (isSameDay) {
+  if (isMultiDay) {
+    dateLabel = " (*Rekap Multi-Hari*)";
+  } else if (isSameDay) {
     dateLabel = uniqueClocks.length === 1 ? ` (*Hari ini • ${uniqueClocks[0]} WIB*)` : " (*Hari ini*)";
   } else if (uniqueClocks.length === 1) {
     dateLabel = ` (*${dayStr} • ${uniqueClocks[0]} WIB*)`;
@@ -912,15 +1062,36 @@ async function saveAndConfirmTransactions(
 
   const ack = `Siap ${userCall}, tercatat${dateLabel}:\n${lines.join("\n")}${extraNotes ? `\n${extraNotes}` : ""}\n\n${footerNote}${switchHint}`;
   await sendTelegramMessage(chatId, ack, threadId, replyMarkup);
+
+  if (Array.isArray(pendingAuditBalances) && pendingAuditBalances.length > 0) {
+    await sendAuditBalancePrompt(userId, chatId, threadId, freshProfile, pendingAuditBalances, userCall);
+  }
+
   return savedItems;
 }
 
 async function processParsedTransactions(userId, chatId, threadId, items, profile, transactions, options = {}) {
-  const { settleDebtId = null, partialDebtSettlement = null, payBillId = null, customPrompt = "", extraNote = "" } = options;
+  const {
+    settleDebtId = null,
+    partialDebtSettlement = null,
+    debtSettlements = [],
+    payBillId = null,
+    customPrompt = "",
+    extraNote = "",
+    pendingAuditBalances = [],
+  } = options;
 
   if (items.some((s) => s.timeKnown === false)) {
     await saveUserProfile(userId, {
-      pendingPastExpense: { items, settleDebtId, partialDebtSettlement, payBillId, createdAt: new Date().toISOString() },
+      pendingPastExpense: {
+        items,
+        settleDebtId,
+        partialDebtSettlement,
+        debtSettlements,
+        payBillId,
+        pendingAuditBalances,
+        createdAt: new Date().toISOString(),
+      },
     });
     await sendPendingPastExpensePrompt(chatId, threadId, items);
     return { mode: "logger_pending_time", count: items.length };
@@ -930,7 +1101,15 @@ async function processParsedTransactions(userId, chatId, threadId, items, profil
   const missingWallet = items.some((s) => !s.walletId);
   if (hasActiveWallets && missingWallet) {
     await saveUserProfile(userId, {
-      pendingWalletSelection: { items, settleDebtId, partialDebtSettlement, payBillId, createdAt: new Date().toISOString() },
+      pendingWalletSelection: {
+        items,
+        settleDebtId,
+        partialDebtSettlement,
+        debtSettlements,
+        payBillId,
+        pendingAuditBalances,
+        createdAt: new Date().toISOString(),
+      },
     });
     await sendWalletSelectionPrompt(chatId, threadId, items, profile, customPrompt);
     return { mode: "logger_pending_wallet", count: items.length };
@@ -939,8 +1118,10 @@ async function processParsedTransactions(userId, chatId, threadId, items, profil
   const saved = await saveAndConfirmTransactions(userId, chatId, threadId, items, profile, transactions, {
     settleDebtId,
     partialDebtSettlement,
+    debtSettlements,
     payBillId,
     extraNote,
+    pendingAuditBalances,
   });
   return { mode: "logger_saved", count: saved.length };
 }
@@ -1111,7 +1292,9 @@ export async function POST(req) {
 
         const settleDebtId = profile?.pendingPastExpense?.settleDebtId || null;
         const partialDebtSettlement = profile?.pendingPastExpense?.partialDebtSettlement || null;
+        const debtSettlements = profile?.pendingPastExpense?.debtSettlements || [];
         const payBillId = profile?.pendingPastExpense?.payBillId || null;
+        const pendingAuditBalances = profile?.pendingPastExpense?.pendingAuditBalances || [];
         let pendingItems = profile?.pendingPastExpense?.items || [];
         if (pendingItems.length === 0) {
           const untimed = transactions.filter((t) => t.timeKnown === false && t.source !== "bank-saqu");
@@ -1145,7 +1328,9 @@ export async function POST(req) {
         const res = await processParsedTransactions(cbUserId, cbChatId, cbThreadId, resolved, profile, transactions, {
           settleDebtId,
           partialDebtSettlement,
+          debtSettlements,
           payBillId,
+          pendingAuditBalances,
         });
         return NextResponse.json({ ok: true, ...res });
       }
@@ -1198,7 +1383,9 @@ export async function POST(req) {
         await saveAndConfirmTransactions(cbUserId, cbChatId, cbThreadId, resolvedItems, profile, transactions, {
           settleDebtId: pending.settleDebtId || null,
           partialDebtSettlement: pending.partialDebtSettlement || null,
+          debtSettlements: pending.debtSettlements || [],
           payBillId: pending.payBillId || null,
+          pendingAuditBalances: pending.pendingAuditBalances || [],
         });
         return NextResponse.json({ ok: true, mode: "wallet_picked_saved", walletId: wallet.id });
       }
@@ -1378,6 +1565,36 @@ export async function POST(req) {
           cbThreadId
         );
         return NextResponse.json({ ok: true, mode: "debt_snoozed" });
+      }
+
+      // 7b. Impaskan Utang & Piutang 1-Tap dari /utang
+      if (data === "debt_simplify") {
+        const res = await simplifyDebts(cbUserId);
+        await clearInlineKeyboard(cbChatId, cb.message?.message_id);
+        const latestProfile = res?.profile || (await getUserProfile(cbUserId));
+        if (!res?.simplified?.length) {
+          await answerCallbackQuery(cbId, "Belum ada yang bisa diimpaskan");
+          await sendTelegramMessage(
+            cbChatId,
+            `ℹ️ Belum ada pasangan utang & piutang dengan nama yang sama untuk diimpaskan.\n\n${buildDebtsListText(latestProfile)}`,
+            cbThreadId,
+            buildDebtsReplyMarkup(latestProfile)
+          );
+          return NextResponse.json({ ok: true, mode: "debt_simplify_empty" });
+        }
+        const lines = res.simplified.map((s) =>
+          s.resultType === "impas"
+            ? `⚖️ Impas *${s.person}*: Piutang ${formatRupiah(s.prevPiutang)} − Utang ${formatRupiah(s.prevUtang)} → *LUNAS (Rp 0)*`
+            : `⚖️ Impas *${s.person}*: Sisa ${s.resultType} *${formatRupiah(s.resultAmount)}*`
+        );
+        await answerCallbackQuery(cbId, "Utang & piutang diimpaskan!");
+        await sendTelegramMessage(
+          cbChatId,
+          `✅ *Utang & Piutang Diimpaskan!*\n\n${lines.join("\n")}\n\n${buildDebtsListText(latestProfile)}`,
+          cbThreadId,
+          buildDebtsReplyMarkup(latestProfile)
+        );
+        return NextResponse.json({ ok: true, mode: "debt_simplified", count: res.simplified.length });
       }
 
       // 8. Split Bill Follow-up: Teman sudah bayar -> refund saldo dompet
@@ -1769,26 +1986,52 @@ export async function POST(req) {
 
       // Tangkap balasan teks NAMA DANA jika ada pendingWalletSelection yang sedang menunggu
       if ((profile?.pendingWalletSelection?.items?.length || profile?.pendingWalletSelection?.transfers?.length) && !hasNominal && !photos) {
-        const cleanedWalletText = text
-          .replace(/^(?:pake|pakai|dari|dr|masuk(?:\s+ke)?|ke|via|pindah(?:\s+ke)?)\s+/i, "")
-          .replace(/\s+(?:aja|deh|ya|dong|lah|nih|bos|tuan|kak|bro)$/i, "")
-          .trim();
-        const matchedWallet = resolveWallet(profile, cleanedWalletText);
-        if (matchedWallet) {
+        const looksLikeQuery =
+          text.includes("?") ||
+          /^(?:cek|lihat|liat|tanya|berapa|hapus|pindahin|rekap|laporan|analisis)\b/i.test(lower) ||
+          /\bberapa\b/i.test(lower);
+
+        if (!looksLikeQuery) {
           const pending = profile.pendingWalletSelection;
           if (pending.mode === "transfer" && pending.transfers?.length) {
-            await completePendingTransferSelection(userId, chatId, threadId, pending, matchedWallet, profile, transactions);
-            return { ok: true, mode: "transfer_wallet_text_saved", walletId: matchedWallet.id };
+            const cleanedWalletText = text
+              .replace(/^(?:pake|pakai|dari|dr|masuk(?:\s+ke)?|ke|via|pindah(?:\s+ke)?)\s+/i, "")
+              .replace(/\s+(?:aja|deh|ya|dong|lah|nih|bos|tuan|kak|bro)$/i, "")
+              .trim();
+            const matchedWallet = resolveWallet(profile, cleanedWalletText);
+            if (matchedWallet) {
+              await completePendingTransferSelection(userId, chatId, threadId, pending, matchedWallet, profile, transactions);
+              return { ok: true, mode: "transfer_wallet_text_saved", walletId: matchedWallet.id };
+            }
+          } else if (pending.items?.length) {
+            const wRes = applyWalletReplyToPendingItems(pending.items, text, profile.wallets || []);
+            if (wRes.matchedAny) {
+              if (!wRes.allResolved) {
+                await saveUserProfile(userId, {
+                  pendingWalletSelection: {
+                    ...pending,
+                    items: wRes.items,
+                    createdAt: new Date().toISOString(),
+                  },
+                });
+                await sendWalletSelectionPrompt(chatId, threadId, wRes.items, profile);
+                return { ok: true, mode: "wallet_text_reply_partial", walletIds: wRes.assignedWalletIds };
+              }
+              await saveAndConfirmTransactions(userId, chatId, threadId, wRes.items, profile, transactions, {
+                settleDebtId: pending.settleDebtId || null,
+                partialDebtSettlement: pending.partialDebtSettlement || null,
+                debtSettlements: pending.debtSettlements || [],
+                payBillId: pending.payBillId || null,
+                pendingAuditBalances: pending.pendingAuditBalances || [],
+              });
+              return {
+                ok: true,
+                mode: "wallet_text_reply_saved",
+                walletId: wRes.assignedWalletIds.length === 1 ? wRes.assignedWalletIds[0] : "multiple",
+                walletIds: wRes.assignedWalletIds,
+              };
+            }
           }
-          const resolvedItems = pending.items.map((it) =>
-            it.walletId ? it : { ...it, walletId: matchedWallet.id, walletName: matchedWallet.name, paymentMethod: matchedWallet.name }
-          );
-          await saveAndConfirmTransactions(userId, chatId, threadId, resolvedItems, profile, transactions, {
-            settleDebtId: pending.settleDebtId || null,
-            partialDebtSettlement: pending.partialDebtSettlement || null,
-            payBillId: pending.payBillId || null,
-          });
-          return { ok: true, mode: "wallet_text_reply_saved", walletId: matchedWallet.id };
         }
       }
 
@@ -1808,13 +2051,23 @@ export async function POST(req) {
       if (isTimeReplyCandidate) {
         const settleDebtId = profile?.pendingPastExpense?.settleDebtId || null;
         const partialDebtSettlement = profile?.pendingPastExpense?.partialDebtSettlement || null;
+        const debtSettlements = profile?.pendingPastExpense?.debtSettlements || [];
         const payBillId = profile?.pendingPastExpense?.payBillId || null;
+        const pendingAuditBalances = profile?.pendingPastExpense?.pendingAuditBalances || [];
         let pendingItems = profile?.pendingPastExpense?.items || [];
         if (pendingItems.length > 0) {
           const updatedItems = applyTimeReplyToPendingItems(pendingItems, text);
           if (updatedItems.some((it) => it.timeKnown === false)) {
             await saveUserProfile(userId, {
-              pendingPastExpense: { items: updatedItems, settleDebtId, partialDebtSettlement, payBillId, createdAt: new Date().toISOString() },
+              pendingPastExpense: {
+                items: updatedItems,
+                settleDebtId,
+                partialDebtSettlement,
+                debtSettlements,
+                payBillId,
+                pendingAuditBalances,
+                createdAt: new Date().toISOString(),
+              },
             });
             await sendPendingPastExpensePrompt(chatId, threadId, updatedItems);
             return { ok: true, mode: "pending_time_partial" };
@@ -1823,7 +2076,9 @@ export async function POST(req) {
           const res = await processParsedTransactions(userId, chatId, threadId, updatedItems, profile, transactions, {
             settleDebtId,
             partialDebtSettlement,
+            debtSettlements,
             payBillId,
+            pendingAuditBalances,
           });
           return { ok: true, ...res };
         }
@@ -1880,7 +2135,7 @@ export async function POST(req) {
         lower === "cek piutang" ||
         lower === "cek utang piutang"
       ) {
-        await sendTelegramMessage(chatId, buildDebtsListText(profile), threadId);
+        await sendTelegramMessage(chatId, buildDebtsListText(profile), threadId, buildDebtsReplyMarkup(profile));
         return { ok: true, mode: "fast_debts_query" };
       }
 
@@ -2170,7 +2425,7 @@ export async function POST(req) {
             finalAmount < Number(matched.amount);
 
           const isPiutang = matched.type === "piutang";
-          const explicitW = (d.walletId || matched.targetWalletId) ? resolveWallet(profile, d.walletId || matched.targetWalletId) : null;
+          const explicitW = d.walletId ? resolveWallet(profile, d.walletId) : null;
           const txItem = {
             type: isPiutang ? "income" : "expense",
             amount: finalAmount,
@@ -2206,6 +2461,8 @@ export async function POST(req) {
         const summaryLines = [];
         const splitButtons = [];
         const pendingWishBuys = [];
+        const pendingDebtTxs = [];
+        const pendingDebtSettlements = [];
 
         // 1a-pre. Pisahkan transfers yang sudah lengkap vs menunggu pilihan dompet
         const readyTransfers = [];
@@ -2226,6 +2483,7 @@ export async function POST(req) {
           }
         }
 
+        const auditBalances = Array.isArray(analysis.auditBalances) ? analysis.auditBalances : [];
         const hasOnlyReadyTransfers =
           readyTransfers.length > 0 &&
           pendingTransfers.length === 0 &&
@@ -2233,7 +2491,11 @@ export async function POST(req) {
           !hasOtherNonTransferOps;
 
         if (hasOnlyReadyTransfers) {
-          await executeAndConfirmTransfers(userId, chatId, threadId, readyTransfers);
+          const trRes = await executeAndConfirmTransfers(userId, chatId, threadId, readyTransfers);
+          if (auditBalances.length > 0) {
+            const postProfile = trRes?.profile || (await getUserProfile(userId));
+            await sendAuditBalancePrompt(userId, chatId, threadId, postProfile, auditBalances, userCall);
+          }
           return { ok: true, mode: "transfer_done", count: readyTransfers.length };
         }
 
@@ -2306,27 +2568,52 @@ export async function POST(req) {
             const payAmt = d.amount > 0 ? d.amount : matched.amount;
             const isExplicitFull = /\b(?:lunas|lunasin|full|semua|beres|impas|ikhlas)\b/i.test(text);
             const isPartial =
-              op === "partial_settle" ||
-              (payAmt > 0 && Number(matched.amount) > 0 && payAmt < Number(matched.amount) && !isExplicitFull);
+              (op === "partial_settle" ||
+                (payAmt > 0 && Number(matched.amount) > 0 && payAmt < Number(matched.amount) && !isExplicitFull)) &&
+              payAmt > 0 &&
+              Number(matched.amount) > 0 &&
+              payAmt < Number(matched.amount);
 
             const explicitW = d.walletId ? resolveWallet(curProfile, d.walletId) : null;
-            if (isPartial && payAmt > 0 && Number(matched.amount) > 0 && payAmt < Number(matched.amount)) {
+            const hasActiveWallets = (curProfile?.wallets || []).some((w) => !w.locked);
+            const isPiutang = matched.type === "piutang";
+            const debtTxItem =
+              payAmt > 0
+                ? {
+                    type: isPiutang ? "income" : "expense",
+                    amount: payAmt,
+                    item: isPartial
+                      ? isPiutang
+                        ? `Cicil piutang ${matched.person}`
+                        : `Cicil utang ${matched.person}`
+                      : isPiutang
+                        ? `Pelunasan piutang ${matched.person}`
+                        : `Bayar utang ${matched.person}`,
+                    category: isPiutang ? "Pemasukan" : "Tagihan",
+                    intent: isPiutang ? "INCOME" : "NEED",
+                    walletId: explicitW?.id || "",
+                    walletName: explicitW?.name || "",
+                    paymentMethod: explicitW?.name || "QRIS",
+                    createdAt: messageTime.toISOString(),
+                    timeKnown: true,
+                    notes: matched.note || "",
+                    source: "telegram-debt",
+                  }
+                : null;
+
+            if (!explicitW && debtTxItem && hasActiveWallets) {
+              pendingDebtTxs.push(debtTxItem);
+              pendingDebtSettlements.push({
+                debtId: matched.id,
+                isPartial,
+                payAmount: payAmt,
+                reason: d.note || "cicil",
+              });
+            } else if (isPartial) {
               const adj = await adjustDebtAmount(userId, matched.id, { delta: -payAmt, reason: d.note || "cicil" });
               if (adj?.profile) curProfile = adj.profile;
-              if (explicitW) {
-                const isPiutang = matched.type === "piutang";
-                await addTransaction(userId, {
-                  type: isPiutang ? "income" : "expense",
-                  amount: payAmt,
-                  item: isPiutang ? `Cicil piutang ${matched.person}` : `Cicil utang ${matched.person}`,
-                  category: isPiutang ? "Pemasukan" : "Tagihan",
-                  intent: isPiutang ? "INCOME" : "NEED",
-                  walletId: explicitW.id,
-                  walletName: explicitW.name,
-                  paymentMethod: explicitW.name,
-                  createdAt: messageTime.toISOString(),
-                  source: "telegram-debt",
-                });
+              if (explicitW && debtTxItem) {
+                await addTransaction(userId, debtTxItem);
                 curProfile = await getUserProfile(userId);
                 summaryLines.push(
                   `✅ Cicil ${matched.type} *${matched.person}* (${formatRupiah(payAmt)} • ${explicitW.name}) → Sisa *${formatRupiah(adj?.debt?.amount ?? 0)}*`
@@ -2339,20 +2626,8 @@ export async function POST(req) {
             } else {
               const settled = await updateDebt(userId, matched.id, { status: "paid" });
               if (settled?.profile) curProfile = settled.profile;
-              if (explicitW && payAmt > 0) {
-                const isPiutang = matched.type === "piutang";
-                await addTransaction(userId, {
-                  type: isPiutang ? "income" : "expense",
-                  amount: payAmt,
-                  item: isPiutang ? `Pelunasan piutang ${matched.person}` : `Bayar utang ${matched.person}`,
-                  category: isPiutang ? "Pemasukan" : "Tagihan",
-                  intent: isPiutang ? "INCOME" : "NEED",
-                  walletId: explicitW.id,
-                  walletName: explicitW.name,
-                  paymentMethod: explicitW.name,
-                  createdAt: messageTime.toISOString(),
-                  source: "telegram-debt",
-                });
+              if (explicitW && debtTxItem) {
+                await addTransaction(userId, debtTxItem);
                 curProfile = await getUserProfile(userId);
                 summaryLines.push(`✅ Lunas ${matched.type} *${matched.person}* (${formatRupiah(payAmt)} • ${explicitW.name})`);
               } else {
@@ -2366,22 +2641,33 @@ export async function POST(req) {
               person: d.person,
               amount: amt,
               note: d.note || "",
-              targetWalletId: d.walletId || "",
+              targetWalletId: "",
               additive: op === "add",
             });
             curProfile = res.profile;
+            let walletNote = "";
+            if (op === "add" && res.debt.type === "piutang" && amt > 0 && d.walletId) {
+              const srcW = resolveWallet(curProfile, d.walletId);
+              if (srcW && !srcW.locked) {
+                const adj = await adjustWalletBalance(userId, srcW.id, -amt);
+                if (adj?.profile) curProfile = adj.profile;
+                if (adj?.wallet) {
+                  walletNote = ` _(potong ${srcW.name} → sisa ${formatRupiah(adj.wallet.balance)})_`;
+                }
+              }
+            }
             const tag = res.debt.type === "piutang" ? "🟢 Piutang" : "🔴 Utang";
             const nextStr = res.debt.amount === null ? "_nominal ?_" : `*${formatRupiah(res.debt.amount)}*`;
             if (res.mode === "added_amount") {
               const prevStr = res.prevAmount === null ? "Rp 0" : formatRupiah(res.prevAmount);
-              summaryLines.push(`${tag} *${res.debt.person}*: ${prevStr} + ${formatRupiah(res.addedAmount)} → ${nextStr}`);
+              summaryLines.push(`${tag} *${res.debt.person}*: ${prevStr} + ${formatRupiah(res.addedAmount)} → ${nextStr}${walletNote}`);
             } else if (res.mode === "updated") {
               const prevStr = res.prevAmount === null ? "?" : formatRupiah(res.prevAmount);
-              summaryLines.push(`${tag} *${res.debt.person}*: ${prevStr} → ${nextStr}`);
+              summaryLines.push(`${tag} *${res.debt.person}*: ${prevStr} → ${nextStr}${walletNote}`);
             } else if (res.mode === "unchanged") {
-              summaryLines.push(`${tag} *${res.debt.person}*: tetap ${nextStr}`);
+              summaryLines.push(`${tag} *${res.debt.person}*: tetap ${nextStr}${walletNote}`);
             } else {
-              summaryLines.push(`${tag} *${res.debt.person}*: ${nextStr} _(baru)_`);
+              summaryLines.push(`${tag} *${res.debt.person}*: ${nextStr} _(baru)_${walletNote}`);
             }
           }
         }
@@ -2690,19 +2976,23 @@ export async function POST(req) {
           await sendWishlistBuyPrompt(chatId, threadId, matchedWish, curProfile);
         }
 
+        const allNewTxs = [...pendingDebtTxs, ...newTxs];
+
         if (pendingTransfers.length > 0) {
           const latestProfile = summaryLines.length > 0 ? await getUserProfile(userId) : curProfile;
           const latestTxs = summaryLines.length > 0 ? await getTransactions(userId, 250) : transactions;
           let pendingItems = [];
           let activeProfile = latestProfile;
 
-          if (newTxs.length > 0) {
-            const allReady = newTxs.every((s) => s.walletId && s.timeKnown !== false);
+          if (allNewTxs.length > 0) {
+            const allReady = allNewTxs.every((s) => s.walletId && s.timeKnown !== false);
             if (allReady) {
-              await saveAndConfirmTransactions(userId, chatId, threadId, newTxs, latestProfile, latestTxs);
+              await saveAndConfirmTransactions(userId, chatId, threadId, allNewTxs, latestProfile, latestTxs, {
+                debtSettlements: pendingDebtSettlements,
+              });
               activeProfile = await getUserProfile(userId);
             } else {
-              pendingItems = newTxs;
+              pendingItems = allNewTxs;
             }
           }
 
@@ -2711,6 +3001,8 @@ export async function POST(req) {
               mode: "transfer",
               transfers: pendingTransfers,
               items: pendingItems,
+              debtSettlements: pendingItems.length > 0 ? pendingDebtSettlements : [],
+              pendingAuditBalances: auditBalances,
               createdAt: new Date().toISOString(),
             },
           });
@@ -2719,11 +3011,13 @@ export async function POST(req) {
         }
 
         // 1c. Jika ada transaksi baru di pesan yang sama, catat sekalian
-        if (newTxs.length > 0) {
+        if (allNewTxs.length > 0) {
           const latestProfile = summaryLines.length > 0 ? await getUserProfile(userId) : curProfile;
           const latestTxs = summaryLines.length > 0 ? await getTransactions(userId, 250) : transactions;
-          const res = await processParsedTransactions(userId, chatId, threadId, newTxs, latestProfile, latestTxs, {
+          const res = await processParsedTransactions(userId, chatId, threadId, allNewTxs, latestProfile, latestTxs, {
+            debtSettlements: pendingDebtSettlements,
             extraNote: summaryLines.length === 0 ? analysis.assistantNote || "" : "",
+            pendingAuditBalances: auditBalances,
           });
           return {
             ok: true,
@@ -2736,6 +3030,11 @@ export async function POST(req) {
             installments: installmentUpdates.length,
             pots: potUpdates.length,
           };
+        }
+
+        if (auditBalances.length > 0) {
+          const latestProfile = summaryLines.length > 0 ? await getUserProfile(userId) : curProfile;
+          await sendAuditBalancePrompt(userId, chatId, threadId, latestProfile, auditBalances, userCall);
         }
 
         if (pendingWishBuys.length > 0 && summaryLines.length === 0) {
@@ -2792,48 +3091,7 @@ export async function POST(req) {
 
       // 3. AUDIT_BALANCE
       if (analysis.action === "AUDIT_BALANCE" && Array.isArray(analysis.auditBalances) && analysis.auditBalances.length > 0) {
-        const audit = computeAuditDiff(profile, analysis.auditBalances);
-        if (audit.items.length === 0) {
-          await sendTelegramMessage(chatId, `Maaf ${userCall}, nama dompet tidak dikenali untuk diaudit.`, threadId);
-          return { ok: true, mode: "audit_empty" };
-        }
-
-        const lines = audit.items.map((it) => {
-          const icon = it.diff === 0 ? "✅" : it.diff > 0 ? "🟢" : "🔴";
-          const diffStr = it.diff === 0 ? "KLOP" : `${it.diff > 0 ? "Surplus +" : "Gap "}${formatRupiah(it.diff)}`;
-          return `${icon} *${it.walletName}*: Catatan ${formatRupiah(it.recorded)} → Real *${formatRupiah(it.actual)}* _(${diffStr})_`;
-        });
-
-        const hasAnyDiff = audit.items.some((it) => it.diff !== 0);
-        const totalLabel =
-          audit.totalDiff === 0
-            ? "✅ *Total 100% KLOP (Gap Rp 0)!*"
-            : audit.totalDiff > 0
-              ? `🟢 *Total Surplus:* *+${formatRupiah(audit.totalDiff)}*`
-              : `🔴 *Total Gap / Minus:* *${formatRupiah(audit.totalDiff)}*`;
-
-        let markup = null;
-        if (hasAnyDiff) {
-          await saveUserProfile(userId, {
-            pendingAuditAdjustment: { items: audit.items, createdAt: new Date().toISOString() },
-          });
-          markup = {
-            inline_keyboard: [
-              [
-                { text: "✅ Sesuaikan Saldo Sekarang", callback_data: "audit_apply" },
-                { text: "❌ Biarkan Dulu", callback_data: "audit_cancel" },
-              ],
-            ],
-          };
-        }
-
-        await sendTelegramMessage(
-          chatId,
-          `🔍 *Hasil Audit Saldo ${userCall}*\n\n${lines.join("\n")}\n\n${totalLabel}`,
-          threadId,
-          markup
-        );
-        return { ok: true, mode: "audit_result" };
+        return sendAuditBalancePrompt(userId, chatId, threadId, profile, analysis.auditBalances, userCall);
       }
 
       // 4. BILL_PAID
@@ -2875,7 +3133,7 @@ export async function POST(req) {
 
       // 6. DEBT_QUERY
       if (analysis.action === "DEBT_QUERY") {
-        await sendTelegramMessage(chatId, buildDebtsListText(profile), threadId);
+        await sendTelegramMessage(chatId, buildDebtsListText(profile), threadId, buildDebtsReplyMarkup(profile));
         return { ok: true, mode: "debt_query" };
       }
 
