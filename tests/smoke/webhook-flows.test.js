@@ -789,3 +789,69 @@ test("Flow 16: End-to-end multi-day recap with split-bills, tarik tunai, debts, 
   assert.equal(openAndani[0].type, "utang");
   assert.equal(openAndani[0].amount, 141300);
 });
+
+test("Flow 17: Telegram reply formatting is clean, mobile-friendly, and free of nested Markdown bugs", async () => {
+  const assertNoNestedMarkdown = (text, label) => {
+    assert.equal(/_[^_\n]*`[^_\n]*_/.test(text), false, `${label}: nested backtick inside italic found in:\n${text}`);
+    assert.equal(/_[^_\n]*\*[^_\n]*_/.test(text), false, `${label}: nested asterisk inside italic found in:\n${text}`);
+  };
+
+  // 1. Expense without wallet -> wallet picker -> confirm (past date)
+  aiHandler = () => ({
+    action: "EXECUTE_OPS",
+    transactions: [
+      { type: "expense", amount: 33200, item: "makan malam", category: "Makan Pokok", intent: "NEED", walletId: "" },
+    ],
+  });
+  const nowUnix = Math.floor(Date.now() / 1000);
+  const rPick = await sendText("kemarin jam 20.30 makan malam 33.2k", nowUnix);
+  assert.equal(rPick.mode, "logger_pending_wallet");
+
+  const pickerMsg = sentMessages.at(-1).text;
+  assertNoNestedMarkdown(pickerMsg, "wallet picker");
+  assert.equal(pickerMsg.includes("• 🔻"), false);
+  assert.equal(pickerMsg.includes("Kurangi / pakai"), false);
+
+  const rConfirm = await sendCallback("pick_wallet:shopeepay");
+  assert.equal(rConfirm.mode, "wallet_picked_saved");
+
+  const confirmExpenseMsg = sentMessages.at(-1).text;
+  assertNoNestedMarkdown(confirmExpenseMsg, "expense confirm");
+  assert.equal(confirmExpenseMsg.includes("/ NEED"), false);
+  assert.match(confirmExpenseMsg, /Makan Pokok • Need • ShopeePay/);
+  const expLines = confirmExpenseMsg.split("\n");
+  const danaLineIdx = expLines.findIndex((l) => l.includes("Dana harian bersih:"));
+  const jatahLineIdx = expLines.findIndex((l) => l.includes("Jatah aman:"));
+  assert.ok(danaLineIdx >= 0 && jatahLineIdx >= 0 && danaLineIdx !== jatahLineIdx);
+
+  // 2. Debt repayment (piutang Ilham) with wallet + assistantNote -> confirm
+  await saveUserProfile(TEST_UID, {
+    ...createSeedProfile(),
+    debts: [{ id: "d_ilham", type: "piutang", person: "Ilham", amount: 16000, note: "parkir", status: "open" }],
+  });
+  aiHandler = () => ({
+    action: "EXECUTE_OPS",
+    debtUpdates: [{ op: "settle", type: "piutang", person: "Ilham", amount: 16000, walletId: "shopeepay" }],
+    assistantNote: "Piutang Tuan kepada Ilham telah lunas dan masuk ke *ShopeePay*.",
+  });
+  const rDebt = await sendText("utang ilham udah lunas, dia tf ke shopeepay", nowUnix);
+  assert.equal(rDebt.mode, "logger_saved");
+
+  const confirmDebtMsg = sentMessages.at(-1).text;
+  assertNoNestedMarkdown(confirmDebtMsg, "debt confirm");
+  assert.equal(confirmDebtMsg.includes("Pemasukan / INCOME"), false);
+  assert.equal(confirmDebtMsg.includes("+Pelunasan"), false);
+  assert.match(confirmDebtMsg, /\*\+Rp 16\.000\*/);
+  assert.match(confirmDebtMsg, /Status piutang \*Ilham\* ditandai \*LUNAS\*/);
+  assert.match(confirmDebtMsg, /💬 Piutang Tuan kepada Ilham telah lunas dan masuk ke \*ShopeePay\*\./);
+
+  // 3. /saldo, /utang, /wishlist clean Markdown check
+  await sendText("/saldo", nowUnix);
+  assertNoNestedMarkdown(sentMessages.at(-1).text, "/saldo");
+
+  await sendText("/utang", nowUnix);
+  assertNoNestedMarkdown(sentMessages.at(-1).text, "/utang");
+
+  await sendText("/wishlist", nowUnix);
+  assertNoNestedMarkdown(sentMessages.at(-1).text, "/wishlist");
+});
